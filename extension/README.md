@@ -23,6 +23,7 @@ reads from the configured RDMA file server.
 | `oasis_narrow_transfer` | `false` | Decode BIGINT/DECIMAL column chunks whose statistics fit as INT32 and widen them on the CPU |
 | `oasis_cast_pushdown` | `false` | Accept integer narrowing casts pushed into the scan when the file statistics fit, and decode the column to the narrow type |
 | `oasis_defer_dict_decoding` | `false` | Transfer column chunks whose data pages are all dictionary-encoded as their dictionary and indices, and emit dictionary vectors |
+| `oasis_string_decoding` | `true` | Decode VARCHAR and BLOB columns on the bitstream's string decoders, if it has any; otherwise DuckDB decodes them on the CPU |
 
 ## Building
 

@@ -23,17 +23,23 @@ namespace oasis {
 class OasisContext;
 
 /**
- * Describes one hardware stream the scheduler dispatches onto: the capability it provides and the
- * hardware bounds of its pipeline. For now OasisContext hardcodes the descriptions from the
- * synthesized configuration; eventually they could be auto-discovered from the hardware.
+ * Describes one hardware stream the scheduler dispatches onto: the capability it provides, the
+ * output ports its sinks write to, and the hardware bounds of its pipeline. OasisContext derives
+ * the descriptions from the configuration the hardware reports.
  */
 struct StreamDescription {
-    StreamCapability capability = StreamCapability::DECODE;
+    // DECODE or BYPASS. A DECODE stream whose decoder also decodes strings additionally provides
+    // DECODE_STRING.
+    StreamCapability capability      = StreamCapability::DECODE;
+    bool             decodes_strings = false;
     // Maximum in-flight flows (the hardware request/config FIFO depth). For DECODE streams this
     // seeds the runtime-tunable pipeline depth.
     size_t max_flows = 1;
-    // Maximum in-flight output buffers (the hardware output-writer FIFO depth).
+    // Maximum in-flight output buffers per port (the hardware output-writer FIFO depth).
     size_t max_buffers = 1;
+    // The output-writer ports of the VALUES and (only if decodes_strings) the HEAP sink.
+    libstf::stream_t values_port = 0;
+    libstf::stream_t heap_port   = 0;
 };
 
 /**
@@ -42,13 +48,14 @@ struct StreamDescription {
  * capability it provides and its pipeline bounds (see StreamDescription).
  *
  * Flows are capability-matched to streams (see StreamCapability): decode flows are load-balanced
- * across the DECODE streams, raw source->sink flows can only run on a BYPASS stream. Each
- * capability has its own dispatch queue so a capability whose streams are full never head-of-line
- * blocks the other.
+ * across the DECODE streams, string decode flows across the DECODE streams that decode strings,
+ * and raw source->sink flows can only run on a BYPASS stream. Each capability has its own dispatch
+ * queue so a capability whose streams are full never head-of-line blocks another.
  *
- * Two knobs are tunable at runtime and apply to the DECODE streams: the number of *active* streams
- * (the span the dispatcher load-balances across) and the per-stream pipeline depth. Streams of
- * other capabilities are always active, with depths fixed by their hardware FIFO bounds
+ * Two knobs are tunable at runtime and apply to the decode streams: the number of *active* streams
+ * (the first streams in id order, which the dispatcher load-balances across) and the per-stream
+ * pipeline depth. The string decoders are the first decoders, so the active span always includes
+ * one. BYPASS streams are always active, with depths fixed by their hardware FIFO bounds
  * (max_flows/max_buffers).
  */
 class Scheduler {
@@ -82,12 +89,12 @@ class Scheduler {
     // Flows currently enqueued across all streams (enqueued in hardware, awaiting completion).
     [[nodiscard]] size_t in_flight_flows() const;
 
-    // Invoked from the interrupt switch for a stream interrupt. The hardware interrupts once per
-    // output buffer. This pops the front pending completion for that stream and pushes the
-    // corresponding buffer onto the splinter's result channel. The interrupt for the sink's final
-    // buffer concludes the flow (the hardware marks it with `last`) and runs the flow/splinter
-    // completion accounting.
-    void handle_completion(libstf::stream_t stream, uint32_t bytes_written, bool last);
+    // Invoked from the interrupt switch for an interrupt of an output port. The hardware interrupts
+    // once per output buffer. This pops the front pending completion for that port and pushes the
+    // corresponding buffer onto the splinter's result channel. The interrupt for a sink's final
+    // buffer concludes the sink (the hardware marks it with `last`), and the last concluded sink of
+    // a flow runs the flow/splinter completion accounting.
+    void handle_completion(libstf::stream_t port, uint32_t bytes_written, bool last);
 
   private:
     struct SplinterCompletion {
@@ -100,7 +107,8 @@ class Scheduler {
     struct InFlight {
         OperatorFlow                        flow;
         std::shared_ptr<SplinterCompletion> completion;
-        bool                                done = false;
+        size_t                              open_sinks = 0; // sinks whose final buffer is pending
+        bool                                done       = false;
     };
 
     // One enqueued sink output buffer awaiting its hardware interrupt, recorded in the stream's
@@ -116,32 +124,42 @@ class Scheduler {
         bool                                last = false;
     };
 
+    using PortBuffers = std::array<size_t, NUM_SINK_PORTS>;
+
     // A queued flow waiting for the dispatcher to place it on a stream providing its capability.
-    // Carries the shared completion record of the splinter it belongs to and its sink's buffer
-    // count (the buffer-slot dispatch gate needs it before the flow is placed).
+    // Carries the shared completion record of the splinter it belongs to and its sinks' buffer
+    // counts per port (the buffer-slot dispatch gate needs them before the flow is placed).
     struct Pending {
         OperatorFlow                        flow;
         std::shared_ptr<SplinterCompletion> completion;
         StreamCapability                    capability  = StreamCapability::DECODE;
-        size_t                              num_buffers = 0;
+        PortBuffers                         num_buffers = {};
     };
 
-    // Per-stream pipeline: The stream's bounds (from its StreamDescription), the list of in-flight
-    // flows, and the count of flows/buffers currently enqueued on this stream. `enqueued` is the
-    // load-balancing metric and the flow FIFO gate. `enqueued_buffers` gates the OutputWRiter
-    // FIFO. Both are atomic and held under no lock: the dispatcher bumps them when it places a flow
-    // and the interrupt thread decrements them as completions land. Keeping them lock-free is what
-    // breaks the lock cycle -- handle_completion must never take dispatch_mutex_ while the
-    // dispatcher holds dispatch_mutex_ and is waiting for the stream mutex. `in_flight`/`done` are
-    // guarded by the stream mutex.
+    // Per-stream pipeline: The stream's bounds and ports (from its StreamDescription), the list of
+    // in-flight flows, and the count of flows/buffers currently enqueued on this stream. `enqueued`
+    // is the load-balancing metric and the flow FIFO gate. `enqueued_buffers` gates the
+    // OutputWriter FIFO of each port. They are atomic and held under no lock: the dispatcher bumps
+    // them when it places a flow and the interrupt thread decrements them as completions land.
+    // Keeping them lock-free is what breaks the lock cycle -- handle_completion must never take
+    // dispatch_mutex_ while the dispatcher holds dispatch_mutex_ and is waiting for the stream
+    // mutex. `in_flight`, `open_sinks`/`done` and `completions` are guarded by the stream mutex.
     struct StreamState {
-        std::mutex                    mutex;
-        std::list<InFlight>           in_flight;
-        std::deque<PendingCompletion> completions; // enqueued buffers awaiting interrupts, in order
-        std::atomic<size_t>           enqueued{0};
-        std::atomic<size_t>           enqueued_buffers{0};
-        size_t                        max_flows   = 1;
-        size_t                        max_buffers = 1;
+        std::mutex          mutex;
+        std::list<InFlight> in_flight;
+        // Per port: enqueued buffers awaiting interrupts, in order
+        std::array<std::deque<PendingCompletion>, NUM_SINK_PORTS> completions;
+        std::atomic<size_t>                                       enqueued{0};
+        std::array<std::atomic<size_t>, NUM_SINK_PORTS>           enqueued_buffers{};
+        size_t                                                    max_flows   = 1;
+        size_t                                                    max_buffers = 1;
+        std::array<libstf::stream_t, NUM_SINK_PORTS>              ports{};
+    };
+
+    // Where the interrupts of an output port go
+    struct PortOwner {
+        libstf::stream_t stream = 0;
+        SinkPort         port   = SinkPort::VALUES;
     };
 
     OasisContext                 &ctx_;
@@ -151,6 +169,8 @@ class Scheduler {
     std::atomic<size_t>           queue_depth_;
 
     std::vector<std::unique_ptr<StreamState>> streams_;
+    // Indexed by output port
+    std::vector<std::optional<PortOwner>> port_owners_;
     // Hardware stream ids providing each capability, in id order. Indexed by StreamCapability.
     std::array<std::vector<libstf::stream_t>, NUM_STREAM_CAPABILITIES> streams_by_capability_;
 
@@ -167,13 +187,13 @@ class Scheduler {
     // slots before measuring load.
     void dispatch_loop();
 
-    // Returns the least-loaded stream providing `capability` that can accept a flow whose sink
-    // spans `num_buffers` buffers (its flow gate and buffer gate both have room). For DECODE the
-    // candidates are the active span and the flow gate is the runtime pipeline depth; for other
-    // capabilities every providing stream is a candidate, gated by its hardware bounds. nullopt if
-    // none. Must be called holding dispatch_mutex_.
-    std::optional<libstf::stream_t> pick_stream(StreamCapability capability,
-                                                size_t           num_buffers) const;
+    // Returns the least-loaded stream providing `capability` that can accept a flow whose sinks
+    // span `num_buffers` buffers per port (its flow gate and buffer gates all have room). For
+    // DECODE and DECODE_STRING the candidates are the streams in the active span and the flow gate
+    // is the runtime pipeline depth; for BYPASS every providing stream is a candidate, gated by its
+    // hardware bounds. nullopt if none. Must be called holding dispatch_mutex_.
+    std::optional<libstf::stream_t> pick_stream(StreamCapability   capability,
+                                                const PortBuffers &num_buffers) const;
 
     // Applies a flow on `stream`: Records a pending completion per sink buffer and enqueues the
     // buffers to the FPGA, parking the flow in the stream's in-flight list. Called only by the

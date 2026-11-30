@@ -58,20 +58,32 @@
 # (after link_design, before opt_design) for opt_design to honor it.
 # =============================================================================
 
-proc oasis_pin_decoder {idx region} {
+# With a pblock name, the decoder joins that pblock (sharing its region) instead of getting its own.
+proc oasis_pin_decoder {idx region {shared ""}} {
+    global oasis_dec_pblock
     set dyn "inst_shell/inst_dynamic/inst_user_wrapper_0/inst_user_c0_0"
     # The decoders live in a NAMED generate block (vfpga_top.svh:
     # `for (...) begin : gen_decoders`), so Vivado names it deterministically
     # "gen_decoders" instead of an auto-numbered genblkN that shifts when other
     # generate blocks are added/removed. Match on that explicit label.
-    set cell [get_cells -quiet "$dyn/gen_decoders\[$idx\].inst_column_chunk_decoder"]
+    # String decoders sit in gen_string, the others in gen_fixed (vfpga_top.svh)
+    set cell [get_cells -quiet "$dyn/gen_decoders\[$idx\].gen_string.inst_column_chunk_decoder"]
+    if {$cell eq ""} {
+        set cell [get_cells -quiet "$dyn/gen_decoders\[$idx\].gen_fixed.inst_column_chunk_decoder"]
+    }
     if {$cell eq ""} {
         puts "oasis_fplan: decoder $idx not present, skipping"
         return
     }
-    set pb "pblock_dec_$idx"
-    create_pblock $pb
+    set oasis_dec_pblock($idx) [expr {$shared eq "" ? "pblock_dec_$idx" : $shared}]
+    set pb $oasis_dec_pblock($idx)
+    if {$shared eq ""} { create_pblock $pb }
     add_cells_to_pblock [get_pblocks $pb] $cell
+    if {$shared ne ""} {
+        set_property DONT_TOUCH TRUE $cell
+        puts "oasis_fplan: pinned decoder $idx -> $pb (shared, boundary locked)"
+        return
+    }
     resize_pblock [get_pblocks $pb] -add $region
     # SNAPPING_MODE lets Vivado legalize the region to valid tile boundaries.
     set_property SNAPPING_MODE ON [get_pblocks $pb]
@@ -92,10 +104,28 @@ proc oasis_pin_decoder {idx region} {
 # only ONE decoder in SLR1 and fill the previously-empty, full-width SLR2 region
 # with two. dec4 is retained as a harmless no-op (get_cells -quiet skips it) so
 # this file still floorplans a 5-decoder build.
+# Three decoders with a string decoder 1 (the default 3 / 2 string build) need their own
+# layout. A string decoder (122k LUT) did not route in SLR1 left next to the CMAC/network
+# module and 38k shell LUTs (build-71, 77% LUTs) nor in a three-row SLR2 half (build-71
+# rerun, 77% LUTs, overlaps all inside the decoder). A fixed decoder in SLR1 left drew 60k LUTs
+# of shell hub logic in with it (rerun 2, level-7 congestion), and keeping that logic out starved
+# the shell (reruns 4-5). So SLR1 carries no decoder: decoders 1 and 2 share one pblock over all
+# of SLR2 plus its unused top row, and the hub logic gets SLR1 left (see oasis_pin_hub). In
+# placement-only trials on build-71's netlist, all SLR2-shared/split layouts stayed at placer
+# congestion level 5 (rerun 2: level 7); pinning the hub cut TNS from -42.8k to -6.8k ns.
+set oasis_dyn "inst_shell/inst_dynamic/inst_user_wrapper_0/inst_user_c0_0"
+set oasis_num_decoders [llength [get_cells -quiet "$oasis_dyn/gen_decoders\[*\].gen_*.inst_column_chunk_decoder"]]
+set oasis_dec1_string [llength [get_cells -quiet "$oasis_dyn/gen_decoders\[1\].gen_string.inst_column_chunk_decoder"]]
+puts "oasis_fplan: $oasis_num_decoders decoders, decoder 1 string: $oasis_dec1_string"
 oasis_pin_decoder 0 {CLOCKREGION_X0Y0:CLOCKREGION_X3Y3}    ;# SLR0 left
-oasis_pin_decoder 1 {CLOCKREGION_X0Y4:CLOCKREGION_X3Y7}    ;# SLR1 left
-oasis_pin_decoder 2 {CLOCKREGION_X0Y8:CLOCKREGION_X3Y10}   ;# SLR2 left
-oasis_pin_decoder 3 {CLOCKREGION_X4Y8:CLOCKREGION_X7Y10}   ;# SLR2 right
+if {$oasis_num_decoders == 3 && $oasis_dec1_string} {
+    oasis_pin_decoder 1 {CLOCKREGION_X0Y8:CLOCKREGION_X7Y10 CLOCKREGION_X0Y11:CLOCKREGION_X3Y11} ;# SLR2
+    oasis_pin_decoder 2 {} pblock_dec_1                        ;# shares SLR2 with decoder 1
+} else {
+    oasis_pin_decoder 1 {CLOCKREGION_X0Y4:CLOCKREGION_X3Y7}    ;# SLR1 left
+    oasis_pin_decoder 2 {CLOCKREGION_X0Y8:CLOCKREGION_X3Y10}   ;# SLR2 left
+    oasis_pin_decoder 3 {CLOCKREGION_X4Y8:CLOCKREGION_X7Y10}   ;# SLR2 right
+}
 
 # =============================================================================
 # StreamWriters -> their decoder's pblock
@@ -112,13 +142,12 @@ oasis_pin_decoder 3 {CLOCKREGION_X4Y8:CLOCKREGION_X7Y10}   ;# SLR2 right
 # from before the rename.
 proc oasis_pin_writer {idx} {
     set dyn "inst_shell/inst_dynamic/inst_user_wrapper_0/inst_user_c0_0"
-    set cell [get_cells -quiet "$dyn/inst_output_writer/gen_stream_writers\[$idx\].inst_stream_writer"]
-    if {$cell eq ""} {
-        set cell [get_cells -quiet "$dyn/inst_output_writer/genblk1\[$idx\].inst_stream_writer"]
-    }
-    set pb [get_pblocks -quiet "pblock_dec_$idx"]
+    # Stream idx carries the decoder's values and, for a string decoder, its heap port
+    set cell [get_cells -quiet "$dyn/inst_output_writer/gen_streams\[$idx\].gen_ports\[*\].inst_stream_writer"]
+    global oasis_dec_pblock
+    set pb [expr {[info exists oasis_dec_pblock($idx)] ? [get_pblocks -quiet $oasis_dec_pblock($idx)] : ""}]
     if {$cell eq "" || $pb eq ""} {
-        puts "oasis_fplan: stream writer $idx (or pblock_dec_$idx) not present, skipping"
+        puts "oasis_fplan: stream writer $idx (or its decoder) not present, skipping"
         return
     }
     add_cells_to_pblock $pb $cell
@@ -126,13 +155,54 @@ proc oasis_pin_writer {idx} {
     # identical, so lock the instance boundary to keep shared logic from fanning
     # back across SLRs. Boundary-only, intra-writer optimization is unaffected.
     set_property DONT_TOUCH TRUE $cell
-    puts "oasis_fplan: pinned stream writer $idx -> pblock_dec_$idx (boundary locked)"
+    puts "oasis_fplan: pinned stream writer $idx -> $pb (boundary locked)"
 }
 
 oasis_pin_writer 0
 oasis_pin_writer 1
 oasis_pin_writer 2
 oasis_pin_writer 3
+
+# Each decoder's RDMARead feeds only that decoder. Unpinned, all three spread over SLR1 left
+# (build-71 rerun 2), including dec0's, whose decoder is in SLR0.
+proc oasis_pin_rdma_read {idx} {
+    set dyn "inst_shell/inst_dynamic/inst_user_wrapper_0/inst_user_c0_0"
+    set cell [get_cells -quiet "$dyn/gen_decoders\[$idx\].inst_rdma_read"]
+    global oasis_dec_pblock
+    set pb [expr {[info exists oasis_dec_pblock($idx)] ? [get_pblocks -quiet $oasis_dec_pblock($idx)] : ""}]
+    if {$cell eq "" || $pb eq ""} {
+        puts "oasis_fplan: rdma read $idx (or its decoder) not present, skipping"
+        return
+    }
+    add_cells_to_pblock $pb $cell
+    set_property DONT_TOUCH TRUE $cell
+    puts "oasis_fplan: pinned rdma read $idx -> $pb (boundary locked)"
+}
+
+oasis_pin_rdma_read 0
+oasis_pin_rdma_read 1
+oasis_pin_rdma_read 2
+oasis_pin_rdma_read 3
+
+# Coyote's credit modules, the bypass reader and the request arbiter/config talk to every decoder
+# and to the shell's RDMA and host paths. With no decoder in SLR1 they get SLR1 left to themselves.
+proc oasis_pin_hub {region} {
+    set uw "inst_shell/inst_dynamic/inst_user_wrapper_0"
+    set dyn "$uw/inst_user_c0_0"
+    set cells [get_cells -quiet [list $uw/inst_remote_credits_wr_rdma $uw/inst_local_credits_host_wr \
+        $uw/inst_remote_credits_rd $uw/inst_remote_resp_rd $uw/inst_local_credits_host_rd \
+        $dyn/inst_rdma_read_bypass $dyn/inst_sq_wr_arbiter $dyn/inst_read_req_config]]
+    if {[llength $cells] == 0} { puts "oasis_fplan: no hub cells, skipping"; return }
+    create_pblock pblock_hub
+    add_cells_to_pblock [get_pblocks pblock_hub] $cells
+    resize_pblock [get_pblocks pblock_hub] -add $region
+    set_property SNAPPING_MODE ON [get_pblocks pblock_hub]
+    set_property IS_SOFT FALSE [get_pblocks pblock_hub]
+    puts "oasis_fplan: pinned [llength $cells] hub cells -> $region"
+}
+if {$oasis_num_decoders == 3 && $oasis_dec1_string} {
+    oasis_pin_hub {CLOCKREGION_X0Y4:CLOCKREGION_X3Y7}   ;# SLR1 left
+}
 
 # =============================================================================
 # Config readback aggregation -> SLR1 (middle die)
@@ -176,8 +246,9 @@ proc oasis_pin_config {name cell_paths region} {
     puts "oasis_fplan: pinned config {$cell_paths} -> $region"
 }
 
+# The decoder config sits in gen_string_config with string decoders and in gen_config without
 oasis_pin_config pblock_config \
-    {inst_config inst_column_chunk_decoder_config} \
+    {inst_config gen_string_config.inst_column_chunk_decoder_config gen_config.inst_column_chunk_decoder_config} \
     {CLOCKREGION_X4Y6:CLOCKREGION_X7Y7} ;# SLR1 right (middle die)
 
 # =============================================================================

@@ -19,6 +19,12 @@ size_t capability_index(StreamCapability capability) {
     return static_cast<size_t>(capability);
 }
 
+size_t port_index(SinkPort port) { return static_cast<size_t>(port); }
+
+bool is_decode(StreamCapability capability) {
+    return capability == StreamCapability::DECODE || capability == StreamCapability::DECODE_STRING;
+}
+
 libstf::stream_t count_decode_streams(const std::vector<StreamDescription> &streams) {
     return static_cast<libstf::stream_t>(
         std::count_if(streams.begin(), streams.end(), [](const StreamDescription &s) {
@@ -45,10 +51,32 @@ Scheduler::Scheduler(OasisContext &ctx, std::vector<StreamDescription> streams)
       queue_depth_(default_pipeline_depth(streams)) {
     streams_.reserve(streams.size());
     for (libstf::stream_t stream = 0; stream < num_streams_; ++stream) {
-        auto state       = std::make_unique<StreamState>();
-        state->max_flows   = std::max<size_t>(streams[stream].max_flows, 1);
-        state->max_buffers = streams[stream].max_buffers;
-        streams_by_capability_[capability_index(streams[stream].capability)].push_back(stream);
+        const auto &description = streams[stream];
+        auto        state       = std::make_unique<StreamState>();
+        state->max_flows        = std::max<size_t>(description.max_flows, 1);
+        state->max_buffers      = description.max_buffers;
+        state->ports[port_index(SinkPort::VALUES)] = description.values_port;
+        state->ports[port_index(SinkPort::HEAP)]   = description.heap_port;
+        streams_by_capability_[capability_index(description.capability)].push_back(stream);
+        if (description.capability == StreamCapability::DECODE && description.decodes_strings) {
+            streams_by_capability_[capability_index(StreamCapability::DECODE_STRING)].push_back(
+                stream);
+        }
+
+        auto own_port = [&](libstf::stream_t port, SinkPort kind) {
+            if (port >= port_owners_.size()) {
+                port_owners_.resize(port + 1);
+            }
+            if (port_owners_[port]) {
+                throw std::logic_error("Two streams describe the same output port " +
+                                       std::to_string(port));
+            }
+            port_owners_[port] = PortOwner{stream, kind};
+        };
+        own_port(description.values_port, SinkPort::VALUES);
+        if (description.decodes_strings) {
+            own_port(description.heap_port, SinkPort::HEAP);
+        }
         streams_.push_back(std::move(state));
     }
     dispatcher_ = std::thread([this] { dispatch_loop(); });
@@ -136,15 +164,24 @@ SplinterResultHandle Scheduler::submit(QuerySplinter splinter) {
         Pending pending;
         pending.capability = required_capability(flow);
         pending.completion = completion;
-        const LocalSinkOperator *sink = nullptr;
+        std::array<const LocalSinkOperator *, NUM_SINK_PORTS> sinks{};
         for (const auto &op : flow) {
             if (const auto *s = dynamic_cast<const LocalSinkOperator *>(op.get())) {
-                assert(sink == nullptr && "flow has more than one sink");
-                sink = s;
+                if (sinks[port_index(s->port())] != nullptr) {
+                    throw std::runtime_error("Flow has more than one sink for the same port");
+                }
+                sinks[port_index(s->port())] = s;
+                pending.num_buffers[port_index(s->port())] = s->buffers().size();
             }
         }
-        assert(sink != nullptr && "flow has no sink");
-        pending.num_buffers    = sink->buffers().size();
+        if (sinks[port_index(SinkPort::VALUES)] == nullptr) {
+            throw std::runtime_error("Flow has no values sink");
+        }
+        const bool has_heap = sinks[port_index(SinkPort::HEAP)] != nullptr;
+        if (has_heap != (pending.capability == StreamCapability::DECODE_STRING)) {
+            throw std::runtime_error(
+                "Flows that decode strings need a heap sink, other flows must not have one");
+        }
         const auto &candidates = streams_by_capability_[capability_index(pending.capability)];
         if (candidates.empty()) {
             throw std::runtime_error(
@@ -154,7 +191,8 @@ SplinterResultHandle Scheduler::submit(QuerySplinter splinter) {
         }
         const bool fits_some_stream =
             std::any_of(candidates.begin(), candidates.end(), [&](libstf::stream_t s) {
-                return pending.num_buffers <= streams_[s]->max_buffers;
+                return std::all_of(pending.num_buffers.begin(), pending.num_buffers.end(),
+                                   [&](size_t n) { return n <= streams_[s]->max_buffers; });
             });
         if (!fits_some_stream) {
             throw std::runtime_error(
@@ -179,13 +217,14 @@ SplinterResultHandle Scheduler::submit(QuerySplinter splinter) {
     return SplinterResultHandle(std::move(channel));
 }
 
-std::optional<libstf::stream_t> Scheduler::pick_stream(StreamCapability capability,
-                                                       size_t           num_buffers) const {
+std::optional<libstf::stream_t> Scheduler::pick_stream(StreamCapability   capability,
+                                                       const PortBuffers &num_buffers) const {
     const auto &candidates = streams_by_capability_[capability_index(capability)];
 
-    // Only the DECODE streams have the runtime knobs: the active span caps the candidates and the
-    // pipeline-depth knob replaces the per-stream hardware flow bound.
-    const bool tunable = capability == StreamCapability::DECODE;
+    // Only the decode streams have the runtime knobs: the active span caps the candidates and the
+    // pipeline-depth knob replaces the per-stream hardware flow bound. The span counts streams in
+    // id order, so the string decoders it covers are a prefix of the DECODE_STRING candidates too.
+    const bool tunable = is_decode(capability);
     size_t     span    = candidates.size();
     if (tunable) {
         span = std::min<size_t>(span, std::max<libstf::stream_t>(active_streams_.load(), 1));
@@ -201,7 +240,13 @@ std::optional<libstf::stream_t> Scheduler::pick_stream(StreamCapability capabili
         if (load >= (tunable ? depth : ss.max_flows)) {
             continue; // Flow gate full.
         }
-        if (ss.max_buffers - ss.enqueued_buffers.load(std::memory_order_relaxed) < num_buffers) {
+        bool buffers_free = true;
+        for (size_t p = 0; p < NUM_SINK_PORTS; ++p) {
+            buffers_free = buffers_free && ss.max_buffers - ss.enqueued_buffers[p].load(
+                                                                std::memory_order_relaxed) >=
+                                               num_buffers[p];
+        }
+        if (!buffers_free) {
             continue; // Not enough free output-writer (buffer) slots.
         }
         if (!best || load < best_load) {
@@ -271,8 +316,10 @@ void Scheduler::dispatch_loop() {
         Pending pending = std::move(queues_[queue_idx].front());
         queues_[queue_idx].pop_front();
         streams_[*stream]->enqueued.fetch_add(1, std::memory_order_relaxed);
-        streams_[*stream]->enqueued_buffers.fetch_add(pending.num_buffers,
-                                                      std::memory_order_relaxed);
+        for (size_t p = 0; p < NUM_SINK_PORTS; ++p) {
+            streams_[*stream]->enqueued_buffers[p].fetch_add(pending.num_buffers[p],
+                                                             std::memory_order_relaxed);
+        }
 
         lock.unlock();
         dispatch_to(*stream, pending);
@@ -303,8 +350,8 @@ void Scheduler::dispatch_to(libstf::stream_t stream, Pending &pending) {
     // Park the flow in the in-flight list; the iterator is stable for handle_completion to flag
     // `done`. The dispatcher already reserved the slot (atomically bumped
     // `enqueued`/`enqueued_buffers`).
-    LocalSinkOperator            *sink = nullptr;
-    std::list<InFlight>::iterator slot;
+    std::vector<LocalSinkOperator *> sinks;
+    std::list<InFlight>::iterator    slot;
     {
         libstf::Profiler::open_regions({profiler_prefix + "dispatch_to::setup"});
         std::lock_guard<std::mutex> lock(ss.mutex);
@@ -313,26 +360,32 @@ void Scheduler::dispatch_to(libstf::stream_t stream, Pending &pending) {
         slot->completion = pending.completion;
         for (auto &op : slot->flow) {
             if (auto *s = dynamic_cast<LocalSinkOperator *>(op.get())) {
-                sink = s;
+                sinks.push_back(s);
             }
         }
-        assert(sink != nullptr && "flow has no sink");
+        assert(!sinks.empty() && "flow has no sink");
+        slot->open_sinks = sinks.size();
 
         // Record a pending completion per sink buffer *before* any buffer is enqueued so the
-        // interrupt that fires once the hardware writes always finds its match. The FIFO order must
-        // equal the enqueue (CSR) order below; both run here, on the single dispatcher thread. The
-        // final buffer's completion concludes the flow.
-        const auto &buffers = sink->buffers();
-        for (size_t i = 0; i < buffers.size(); ++i) {
-            ss.completions.push_back(PendingCompletion{buffers[i], sink->tag(), slot->completion,
-                                                       slot, i + 1 == buffers.size()});
+        // interrupt that fires once the hardware writes always finds its match. The FIFO order of
+        // each port must equal the enqueue (CSR) order below; both run here, on the single
+        // dispatcher thread. A sink's final buffer concludes the sink.
+        for (auto *sink : sinks) {
+            const auto &buffers = sink->buffers();
+            for (size_t i = 0; i < buffers.size(); ++i) {
+                ss.completions[port_index(sink->port())].push_back(PendingCompletion{
+                    buffers[i], sink->tag(), slot->completion, slot, i + 1 == buffers.size()});
+            }
         }
         libstf::Profiler::close_regions({profiler_prefix + "dispatch_to::setup"});
     }
 
-    // Enqueue the sink's output buffers to the FPGA (CSR writes), in FIFO order, before the sources
-    // trigger the transfer so the hardware output writer already has a destination.
-    sink->apply(stream, ctx_);
+    // Enqueue the sinks' output buffers to the FPGA (CSR writes) on their ports, in FIFO order,
+    // before the sources trigger the transfer so the hardware output writer already has a
+    // destination.
+    for (auto *sink : sinks) {
+        sink->apply(ss.ports[port_index(sink->port())], ctx_);
+    }
 
     // Apply the remaining operators (sources, decode config), which start the transfer.
     for (auto &op : slot->flow) {
@@ -348,9 +401,15 @@ void Scheduler::dispatch_to(libstf::stream_t stream, Pending &pending) {
     libstf::Profiler::close_regions({profiler_prefix + "dispatch_to"});
 }
 
-void Scheduler::handle_completion(libstf::stream_t stream, uint32_t bytes_written,
+void Scheduler::handle_completion(libstf::stream_t port, uint32_t bytes_written,
                                   [[maybe_unused]] bool last) {
-    StreamState &ss = *streams_[stream];
+    if (port >= port_owners_.size() || !port_owners_[port]) {
+        assert(false && "interrupt on an output port no stream owns");
+        return;
+    }
+    const PortOwner owner = *port_owners_[port];
+    StreamState    &ss    = *streams_[owner.stream];
+    auto           &completions = ss.completions[port_index(owner.port)];
 
     PendingCompletion pc;
     {
@@ -358,35 +417,38 @@ void Scheduler::handle_completion(libstf::stream_t stream, uint32_t bytes_writte
         // A completion with nothing pending means a duplicate, misrouted, or stale (previous
         // scan's) interrupt. Popping an empty deque is UB in release builds; drop instead so the
         // anomaly cannot corrupt the completion pipeline.
-        if (ss.completions.empty()) {
-            assert(false && "interrupt on stream with no pending completion");
+        if (completions.empty()) {
+            assert(false && "interrupt on port with no pending completion");
             return;
         }
-        pc = std::move(ss.completions.front());
-        ss.completions.pop_front();
+        pc = std::move(completions.front());
+        completions.pop_front();
     }
 
     // This buffer's hardware output-writer slot is free again.
-    ss.enqueued_buffers.fetch_sub(1, std::memory_order_relaxed);
+    ss.enqueued_buffers[port_index(owner.port)].fetch_sub(1, std::memory_order_relaxed);
 
     // Surface the buffer to the splinter's consumer, tagged so it lands in the right column.
     pc.buffer->size = bytes_written;
     pc.completion->channel->push_batch(pc.tag, pc.buffer);
 
-    // The hardware sets `last` on the interrupt of the buffer that saw the flow's final beat --
-    // that must be exactly the sink's final buffer. The accounting below trusts the software
-    // bookkeeping (pc.last) so a stray hardware flag cannot corrupt the pipeline.
+    // The hardware sets `last` on the interrupt of the buffer that saw the port's final beat of
+    // the flow -- that must be exactly the sink's final buffer. The accounting below trusts the
+    // software bookkeeping (pc.last) so a stray hardware flag cannot corrupt the pipeline.
     assert(last == pc.last && "hardware `last` flag disagrees with the sink's final buffer");
 
+    bool flow_done = false;
     if (pc.last) {
-        // Flow done (one interrupt, for the sink's final buffer, concludes each flow): flag the
-        // slot reapable, free the pipeline slot, run the splinter accounting, and wake the
-        // dispatcher to reap (and destroy the flow) on its own thread. The counters are atomic, so
-        // this never nests dispatch_mutex_ with ss.mutex.
-        {
-            std::lock_guard<std::mutex> slock(ss.mutex);
-            pc.slot->done = true;
-        }
+        std::lock_guard<std::mutex> slock(ss.mutex);
+        flow_done     = --pc.slot->open_sinks == 0;
+        pc.slot->done = flow_done;
+    }
+
+    if (flow_done) {
+        // Flow done (the final buffer of its last open sink): the slot is flagged reapable, free
+        // the pipeline slot, run the splinter accounting, and wake the dispatcher to reap (and
+        // destroy the flow) on its own thread. The counters are atomic, so this never nests
+        // dispatch_mutex_ with ss.mutex.
         ss.enqueued.fetch_sub(1, std::memory_order_relaxed);
 
         // Whole-splinter close: Exactly once, by whichever flow finishes last. acq_rel makes the

@@ -164,4 +164,21 @@ bool HasOnlyDictionaryPages(const duckdb_parquet::ColumnMetaData &cmd) {
 	return true;
 }
 
+bool HasOnlyStringDecoderEncodings(const duckdb_parquet::ColumnMetaData &cmd) {
+	using duckdb_parquet::Encoding;
+	for (auto encoding : cmd.encodings) {
+		switch (encoding) {
+		case Encoding::PLAIN:
+		case Encoding::PLAIN_DICTIONARY:
+		case Encoding::RLE_DICTIONARY:
+		case Encoding::RLE: // Levels
+		case Encoding::BIT_PACKED:
+			break;
+		default:
+			return false;
+		}
+	}
+	return true;
+}
+
 } // namespace duckdb

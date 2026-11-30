@@ -39,7 +39,7 @@ void LocalSourceOperator::print(std::ostream &os) const {
 void DecodeColumnChunkOperator::apply(libstf::stream_t stream, OasisContext &ctx) {
     auto config = ctx.config<parcore::ColumnChunkDecoderConfig>();
     config->enqueue_column_chunk(stream, compression_, num_values_, type_, is_required_,
-                                 logical_type_, defer_dict_decoding_);
+                                 logical_type_, defer_dict_decoding_, string_heap_addr_);
 }
 
 void DecodeColumnChunkOperator::print(std::ostream &os) const {
@@ -60,8 +60,8 @@ void LocalSinkOperator::print(std::ostream &os) const {
     for (const auto &buffer : buffers_) {
         bytes += buffer->size;
     }
-    os << "HostBufferSink(tag=" << tag_ << ", buffers=" << buffers_.size() << ", size=" << bytes
-       << ")";
+    os << "HostBufferSink(tag=" << tag_ << ", port=" << (port_ == SinkPort::HEAP ? "heap" : "values")
+       << ", buffers=" << buffers_.size() << ", size=" << bytes << ")";
 }
 
 } // namespace oasis

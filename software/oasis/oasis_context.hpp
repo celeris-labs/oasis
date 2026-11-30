@@ -43,9 +43,10 @@ public:
     std::shared_ptr<libstf::Buffer> allocate_output_buffer(size_t size);
 
     /**
-     * Maps the buffer into the hardware TLB and enqueues it to the output writer for `stream`.
+     * Maps the buffer into the hardware TLB and enqueues it to the output writer for the output
+     * `port`.
      */
-    void enqueue_output_buffer(libstf::stream_t stream, libstf::Buffer &buffer);
+    void enqueue_output_buffer(libstf::stream_t port, libstf::Buffer &buffer);
 
     /**
      * Routes a hardware interrupt to the scheduler.
@@ -63,6 +64,9 @@ public:
     }
 
     bool isRDMAEnabled() const { return rdma_enabled_; }
+
+    // The decoders 0 to num_string_decoders() - 1 also decode strings
+    libstf::stream_t num_string_decoders() const { return num_string_decoders_; }
 
     /**
      * Establishes one RDMA queue pair (i.e. one cThread) per hardware read-request stream with the
@@ -116,6 +120,7 @@ private:
     std::shared_ptr<libstf::MemConfig> mem_config_;
 
     bool rdma_enabled_;
+    libstf::stream_t num_string_decoders_ = 0;
     std::vector<std::shared_ptr<coyote::cThread>> rdma_cthreads_;
 
     std::unique_ptr<Scheduler> scheduler_;
