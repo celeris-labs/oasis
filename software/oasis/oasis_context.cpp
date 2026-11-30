@@ -62,6 +62,11 @@ OasisContext::OasisContext(std::shared_ptr<libstf::MemoryPool> memory_pool)
     // stream when RDMA is wired in. If the counts match, RDMA wasn't synthesized into this shell.
     rdma_enabled_ = mem_config_->num_streams() != cc_config->num_decoders();
 
+    // The driver hands out ctids in any order, e.g. reversed after a process exited without
+    // unregistering its threads, so the hardware is told which thread maps the buffers and handles
+    // the notifications.
+    mem_config_->set_ctid(cthread_->getCtid());
+
     auto read_req_config = config<ReadReqConfig>();
     for (libstf::stream_t stream = 0; stream < read_req_config->num_streams(); ++stream) {
         read_req_config->set_ctid(stream, cthread_->getCtid());

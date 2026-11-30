@@ -25,15 +25,26 @@ end
 
 localparam NUM_STREAMS        = N_STRM_AXI;
 localparam DATABEAT_SIZE      = AXI_DATA_BITS / 8;
-// MemConfig write side needs NUM_STREAMS+1 regs, read side needs 3 (ID, num_streams, max_enqueued).
-localparam MEM_CONFIG_NUM_REGS = (NUM_STREAMS + 1 > 3) ? NUM_STREAMS + 1 : 3;
+// MemConfig write side needs NUM_STREAMS+2 regs (buffers, flush, ctid), read side needs 4 (ID,
+// num_streams, max_enqueued, empty_stream_consumes_buffer).
+localparam MEM_CONFIG_NUM_REGS = (NUM_STREAMS + 2 > 4) ? NUM_STREAMS + 2 : 4;
 
-localparam NUM_CONFIGS   = 3;
+localparam NUM_CONFIGS   = 4;
 `ifdef EN_RDMA
 localparam NUM_DECODERS  = NUM_STREAMS - 1;
 `else
 localparam NUM_DECODERS  = NUM_STREAMS;
 `endif
+
+// GenericConfig read side: The config ID register, the OutputWriter notify counter, and (with
+// RDMA) the bypass StreamProfiler counters.
+localparam NUM_BYPASS_PROFILE_REGS = 5;
+`ifdef EN_RDMA
+localparam NUM_GENERIC_READ_REGS   = 1 + NUM_BYPASS_PROFILE_REGS;
+`else
+localparam NUM_GENERIC_READ_REGS   = 1;
+`endif
+localparam GENERIC_CONFIG_NUM_REGS = NUM_GENERIC_READ_REGS + 1;
 
 // -- Fix clock and reset names --------------------------------------------------------------------
 logic clk;
@@ -57,7 +68,8 @@ GlobalConfig #(
     .ADDR_SPACE_SIZES({
         MEM_CONFIG_NUM_REGS,
         COLUMN_CHUNK_DECODER_READ_REGS(NUM_DECODERS),
-        NUM_READ_REQ_CONFIG_REGS * NUM_STREAMS
+        NUM_READ_REQ_CONFIG_REGS * NUM_STREAMS,
+        GENERIC_CONFIG_NUM_REGS
     }),
     .READ_CONFIG_SKID_DEPTH(2)
 ) inst_config (
@@ -107,6 +119,23 @@ ReadReqConfig #(
 
     .out(read_conf),
     .ctid(read_ctid)
+);
+
+logic[AXIL_DATA_BITS - 1:0] generic_read_regs[NUM_GENERIC_READ_REGS];
+logic[AXIL_DATA_BITS - 1:0] generic_write_regs[1];
+
+GenericConfig #(
+    .NUM_READ_REGISTERS(NUM_GENERIC_READ_REGS),
+    .NUM_WRITE_REGISTERS(1) // GenericConfig requires at least one write register, it is unused
+) inst_generic_config (
+    .clk(clk),
+    .rst_n(rst_n),
+
+    .write_config(write_configs[3]),
+    .read_config(read_configs[3]),
+
+    .in(generic_read_regs),
+    .out(generic_write_regs)
 );
 
 // -- Arbiter the read send queue ------------------------------------------------------------------
@@ -169,6 +198,20 @@ for (genvar I = 0; I < NUM_DECODERS; I++) begin : gen_decoders
     );
 `endif
 
+    // The decoder and the configuration are pinned to different pblocks, mostly in different SLRs.
+    // This register stage is not pinned, so the placer can put it between them.
+    decoder_profile_i decoder_profile();
+
+    always_ff @(posedge clk) begin
+        if (!rst_n) begin
+            decoder_profiles[I].counters <= 'X;
+            decoder_profile.stop         <= 1'b0;
+        end else begin
+            decoder_profiles[I].counters <= decoder_profile.counters;
+            decoder_profile.stop         <= decoder_profiles[I].stop;
+        end
+    end
+
     ColumnChunkDecoder #(
         .DATABEAT_SIZE(DATABEAT_SIZE)
     ) inst_column_chunk_decoder (
@@ -180,7 +223,7 @@ for (genvar I = 0; I < NUM_DECODERS; I++) begin : gen_decoders
         .in(decoder_in),
         .out(typed_out),
 
-        .profile(decoder_profiles[I])
+        .profile(decoder_profile)
     );
 
     // Discard typed
@@ -228,9 +271,36 @@ NDataToAXI #(data8_t, DATABEAT_SIZE) inst_ndata_to_axi_bypass (
     .in(bypass_ndata),
     .out(axi_out[BYPASS_ID])
 );
+
+// -- Bypass stream profiling ----------------------------------------------------------------------
+stream_profile_i bypass_profile();
+
+StreamProfiler #(
+    .OUT_REG_LEVELS(3)
+) inst_bypass_profiler (
+    .clk(clk),
+    .rst_n(rst_n),
+
+    .last (bypass_ndata.last),
+    .valid(bypass_ndata.valid),
+    .ready(bypass_ndata.ready),
+
+    .profile(bypass_profile)
+);
+
+assign generic_read_regs[1] = bypass_profile.counters.handshakes_cycles;
+assign generic_read_regs[2] = bypass_profile.counters.starved_cycles;
+assign generic_read_regs[3] = bypass_profile.counters.stalled_cycles;
+assign generic_read_regs[4] = bypass_profile.counters.idle_cycles;
+assign generic_read_regs[5] = bypass_profile.counters.last_handshakes;
+
+assign bypass_profile.stop = read_configs[3].read_valid && read_configs[3].read_ready &&
+                             read_configs[3].read_addr == NUM_GENERIC_READ_REGS;
 `endif
 
 // -- Output writer --------------------------------------------------------------------------------
+data64_t notify_count;
+
 OutputWriter inst_output_writer (
     .clk(clk),
     .rst_n(rst_n),
@@ -242,5 +312,9 @@ OutputWriter inst_output_writer (
     .mem_config(mem_conf),
 
     .data_in(axi_out),
-    .data_out(axis_host_send)
+    .data_out(axis_host_send),
+
+    .notify_count(notify_count)
 );
+
+assign generic_read_regs[0] = notify_count;

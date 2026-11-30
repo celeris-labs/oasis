@@ -31,16 +31,41 @@ endif()
 set(COMP_CORES 64)
 set(BUILD_OPT 1)
 
+# Network register stages (Coyote default 6). They pipeline the RDMA slice array, the RDMA memory
+# AXI path and the network config slices. In placed u55c builds each of these spans at most ~2 clock
+# regions plus one SLR0/SLR1 crossing, so 6 stages mostly add registers to the already full SLR1
+# (build-54 failed routing there). 3 keeps one hop for the crossing and still halves the stages.
+set(NR_N_S0 3)
+
+# Dynamic host register stages towards the vFPGA (Coyote default 3). The last stage feeds the user 
+# credit logic register to register across ~100 rows and two clock regions (build-61), so one more 
+# stage gives the placer a register in between.
+set(NR_DH_S1 4)
+
 # Target FPGA device (override with -DFDEV_NAME=v80 for the Alveo V80)
 set(FDEV_NAME u55c CACHE STRING "Target FPGA device (u55c, v80, ...)")
 
 # Enable 1 GiB huge pages in the TLB
 set(TLBL_BITS 30)
 
+# vFPGA floorplan: pin each ColumnChunkDecoder to an SLR to avoid the cross-SLR
+# scatter that wrecks timing in multi-decoder builds. The file is procedural Tcl, so
+# it goes through Coyote's POST_LINK_TCL hook, which sources it right after every
+# link_design (shell_link stage in link.tcl for our EN_PR=0 shell flow). Not via
+# FPLAN_PATH: Coyote only sources that in the EN_PR=1 dynamic flow. Enabled by
+# default for multi-decoder u55c builds, disable with -DOASIS_AUTO_FPLAN=OFF.
+# Hooks passed via -DPOST_LINK_TCL=... are kept and run before this one.
+# Must stay before validation_checks_hw(), which resolves the hook paths.
+option(OASIS_AUTO_FPLAN "Auto-apply the bundled vFPGA floorplan (multi-decoder u55c)" ON)
+if(OASIS_AUTO_FPLAN AND FDEV_NAME STREQUAL "u55c" AND N_DECODERS GREATER 1)
+    list(APPEND POST_LINK_TCL "${CMAKE_SOURCE_DIR}/src/oasis_fplan.xdc")
+    message(STATUS "OASIS: using vFPGA floorplan ${CMAKE_SOURCE_DIR}/src/oasis_fplan.xdc")
+endif()
+
 validation_checks_hw()
 
 load_apps (
-    VFPGA_C0_0 "src ../parcore/libstf/hardware/src ../parcore/vhsnunzip/src ../parcore/hardware/src ../celeris/hardware/src"
+    VFPGA_C0_0 "src ../parcore/libstf/hardware/src ../parcore/vhsnunzip/src ../parcore/hardware/src"
 )
 
 create_hw()
