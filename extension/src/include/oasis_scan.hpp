@@ -85,13 +85,16 @@ struct OasisScanBindData : public TableFunctionData {
 
 struct ProjectedColumn {
 	size_t column_id;
-	size_t elem_size; // 0 for CPU (string) columns
-	bool is_cpu;      // variable-length column decoded on the CPU path, not the FPGA
+	size_t elem_size; // 0 for CPU columns
+	bool is_cpu;      // string column decoded on the CPU path, not the FPGA
 	// Signed 64-bit integer column (BIGINT or DECIMAL on INT64) whose chunks may be transferred as
 	// INT32 when their statistics fit (see oasis_narrow_transfer). The scan widens them back.
 	bool narrowable = false;
 	// Type the decoders cast the column to for a cast pushed into the scan (oasis_cast_pushdown).
 	std::optional<libstf::type_t> cast_type;
+	// String column decoded by the string decoders (oasis_string_decoding) to DuckDB string_t
+	// records, whose long strings point into a second heap buffer.
+	bool is_string = false;
 };
 
 // Global scan state shared across all DuckDB worker threads of one read_oasis scan. Following
@@ -112,6 +115,9 @@ struct OasisScanGlobalState : public GlobalTableFunctionState {
 	// Whether chunks whose data pages are all dictionary-encoded are transferred as their dictionary
 	// and indices, and emitted as dictionary vectors (oasis_defer_dict_decoding).
 	bool defer_dict_decoding = false;
+
+	// Whether string columns are decoded on the string decoders (oasis_string_decoding)
+	bool string_decoding = false;
 
 	// filter_prune support. When the plan consumes fewer columns than the scan reads (some are
 	// filter-only), can_prune is set, projection_ids holds the indices (into projected_columns)
@@ -216,6 +222,8 @@ struct OasisScanLocalState : public LocalTableFunctionState {
 		size_t batches_remaining = 0;
 
 		std::vector<std::shared_ptr<libstf::Buffer>> hw_buffers;
+		// Per projection index: the string heap of a string column (null otherwise)
+		std::vector<std::shared_ptr<libstf::Buffer>> heap_buffers;
 		std::vector<std::vector<std::shared_ptr<libstf::Buffer>>> cpu_buffers;
 	};
 
@@ -224,6 +232,7 @@ struct OasisScanLocalState : public LocalTableFunctionState {
 	bool groups_exhausted = false;
 
 	std::vector<std::shared_ptr<libstf::Buffer>> current_buffers;
+	std::vector<std::shared_ptr<libstf::Buffer>> current_heaps;
 
 	// The current group's narrowed flags (see PendingGroup).
 	std::vector<bool> current_narrowed;

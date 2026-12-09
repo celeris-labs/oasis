@@ -68,11 +68,39 @@ AXIToNData #(
     .out(ndata)
 );
 
-// -- Head stripping -------------------------------------------------------------------------------
+// -- Request register ------------------------------------------------------------------------------
+// The shift offset fans out to every barrel shifter mux, so it is computed before a register stage
+// instead of directly from the request FIFO's (BRAM) output. The request is in this skid buffer long
+// before its data returns from the host, so the extra cycle does not stall the stream.
+typedef struct packed {
+    logic [OFFSET_WIDTH - 1:0]  shift_offset;
+    logic [DATABEAT_SIZE - 1:0] head_keep_mask;
+} req_shift_t;
+
+ready_valid_i #(req_shift_t) req_shift_in (clk, reset_synced);
+ready_valid_i #(req_shift_t) req_shift    (clk, reset_synced);
+
 logic [OFFSET_WIDTH - 1:0] head;
+assign head = req.data.vaddr[OFFSET_WIDTH - 1:0];
+
+assign req_shift_in.data.shift_offset   = (DATABEAT_SIZE - head) & (DATABEAT_SIZE - 1);
+assign req_shift_in.data.head_keep_mask = {DATABEAT_SIZE{1'b1}} << head;
+assign req_shift_in.valid               = req.valid;
+assign req.ready                        = req_shift_in.ready;
+
+SkidBuffer #(
+    .data_t(req_shift_t)
+) inst_req_skid (
+    .clk(clk),
+    .rst_n(reset_synced),
+
+    .in(req_shift_in),
+    .out(req_shift)
+);
+
+// -- Head stripping -------------------------------------------------------------------------------
 logic [OFFSET_WIDTH - 1:0] shift_offset;
-assign head         = req.data.vaddr[OFFSET_WIDTH - 1:0];
-assign shift_offset = (DATABEAT_SIZE - head) & (DATABEAT_SIZE - 1);
+assign shift_offset = req_shift.data.shift_offset;
 
 logic in_transfer;
 logic first_beat;
@@ -85,11 +113,11 @@ always_ff @(posedge clk) begin
     end
 end
 
-assign req.ready = ndata.valid && ndata.ready && ndata.last;
+assign req_shift.ready = ndata.valid && ndata.ready && ndata.last;
 
 ndata_i #(data8_t, DATABEAT_SIZE) masked (clk, reset_synced);
 logic [DATABEAT_SIZE - 1:0] head_keep_mask;
-assign head_keep_mask = {DATABEAT_SIZE{1'b1}} << head;
+assign head_keep_mask = req_shift.data.head_keep_mask;
 
 assign masked.data  = ndata.data;
 assign masked.keep  = first_beat ? (ndata.keep & head_keep_mask) : ndata.keep;
@@ -98,11 +126,13 @@ assign masked.valid = ndata.valid;
 assign ndata.ready  = masked.ready;
 
 // -- Barrel shifter -------------------------------------------------------------------------------
+// The shift offset drives every mux of the first stages, so a register after every three stages 
+// keeps it to one LUT (and F7 mux) level in front of a register.
 ndata_i #(data8_t, DATABEAT_SIZE) shifted (clk, reset_synced);
 BarrelShifter #(
     .data_t(data8_t),
     .NUM_ELEMENTS(DATABEAT_SIZE),
-    .REGISTER_LEVELS(1)
+    .REGISTER_LEVELS(2)
 ) inst_barrel_shifter (
     .clk(clk),
     .rst_n(reset_synced),

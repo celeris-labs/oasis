@@ -12,23 +12,26 @@
 namespace oasis {
 
 /**
- * One operator flow: source(s) -> operator(s) -> sink, ending in exactly one LocalSinkOperator.
- * OperatorFlows are mapped onto hardware streams.
+ * One operator flow: source(s) -> operator(s) -> sink(s), ending in exactly one VALUES
+ * LocalSinkOperator, plus one HEAP sink if the flow decodes strings. OperatorFlows are mapped onto
+ * hardware streams.
  */
 using OperatorFlow = std::vector<std::unique_ptr<Operator>>;
 
 /**
  * Capability a hardware stream provides (and a flow requires). DECODE streams run flows that
- * decode column chunks. BYPASS streams have no decoder, so the source writes directly into the
- * sink.
+ * decode column chunks, DECODE_STRING streams are DECODE streams that also decode strings. BYPASS
+ * streams have no decoder, so the source writes directly into the sink.
  */
-enum class StreamCapability : uint8_t { DECODE = 0, BYPASS = 1 };
-constexpr size_t NUM_STREAM_CAPABILITIES = 2;
+enum class StreamCapability : uint8_t { DECODE = 0, DECODE_STRING = 1, BYPASS = 2 };
+constexpr size_t NUM_STREAM_CAPABILITIES = 3;
 
 inline const char *to_string(StreamCapability capability) {
     switch (capability) {
     case StreamCapability::DECODE:
         return "DECODE";
+    case StreamCapability::DECODE_STRING:
+        return "DECODE_STRING";
     case StreamCapability::BYPASS:
         return "BYPASS";
     }
@@ -39,8 +42,9 @@ inline const char *to_string(StreamCapability capability) {
 // capability it requires.
 inline StreamCapability required_capability(const OperatorFlow &flow) {
     for (const auto &op : flow) {
-        if (dynamic_cast<const DecodeColumnChunkOperator *>(op.get()) != nullptr) {
-            return StreamCapability::DECODE;
+        if (const auto *decode = dynamic_cast<const DecodeColumnChunkOperator *>(op.get())) {
+            return decode->decodes_strings() ? StreamCapability::DECODE_STRING
+                                             : StreamCapability::DECODE;
         }
     }
     // A flow without a decode operator runs raw source->sink on a bypass stream, which only

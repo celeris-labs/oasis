@@ -57,12 +57,18 @@ OasisContext::OasisContext(std::shared_ptr<libstf::MemoryPool> memory_pool)
         throw std::runtime_error(msg.str());
     }
 
-    auto cc_config = config<parcore::ColumnChunkDecoderConfig>();
-    // The hardware exposes one MemConfig stream per column-chunk decoder plus an extra bypass
-    // stream when RDMA is wired in. If the counts match, RDMA wasn't synthesized into this shell.
-    rdma_enabled_ = mem_config_->num_streams() != cc_config->num_decoders();
-
+    auto cc_config       = config<parcore::ColumnChunkDecoderConfig>();
     auto read_req_config = config<ReadReqConfig>();
+    // The hardware has one read stream per column-chunk decoder plus an extra bypass stream when
+    // RDMA is wired in. If the counts match, RDMA wasn't synthesized into this shell.
+    rdma_enabled_        = read_req_config->num_streams() != cc_config->num_decoders();
+    num_string_decoders_ = cc_config->num_string_decoders();
+
+    // The driver hands out ctids in any order, e.g. reversed after a process exited without
+    // unregistering its threads, so the hardware is told which thread maps the buffers and handles
+    // the notifications.
+    mem_config_->set_ctid(cthread_->getCtid());
+
     for (libstf::stream_t stream = 0; stream < read_req_config->num_streams(); ++stream) {
         read_req_config->set_ctid(stream, cthread_->getCtid());
     }
@@ -76,20 +82,39 @@ OasisContext::OasisContext(std::shared_ptr<libstf::MemoryPool> memory_pool)
     // Clear any stale buffers left enqueued in hardware from a previous run.
     mem_config_->flush_buffers();
 
-    // Stream scheduler.
+    // Stream scheduler. The MemConfig streams are the output ports: String decoder I writes its
+    // values on port 2I and its heap on port 2I + 1, the other decoders and the bypass stream write
+    // port num_string_decoders + I (see vfpga_top.svh).
     std::vector<StreamDescription> stream_descriptions;
-    stream_descriptions.reserve(mem_config_->num_streams());
+    stream_descriptions.reserve(read_req_config->num_streams());
     for (libstf::stream_t stream = 0; stream < cc_config->num_decoders(); ++stream) {
-        stream_descriptions.push_back({StreamCapability::DECODE,
-                                       cc_config->maximum_num_enqueued_configs(),
-                                       mem_config_->maximum_num_enqueued_buffers()});
+        StreamDescription description;
+        description.capability      = StreamCapability::DECODE;
+        description.decodes_strings = cc_config->is_string_decoder(stream);
+        description.max_flows       = cc_config->maximum_num_enqueued_configs();
+        description.max_buffers     = mem_config_->maximum_num_enqueued_buffers();
+        description.values_port =
+            description.decodes_strings ? 2 * stream : num_string_decoders_ + stream;
+        description.heap_port = 2 * stream + 1;
+        stream_descriptions.push_back(description);
     }
     if (rdma_enabled_) {
-        stream_descriptions.push_back({StreamCapability::BYPASS,
-                                       ReadReqConfig::MAXIMUM_NUM_ENQUEUED_REQUESTS,
-                                       mem_config_->maximum_num_enqueued_buffers()});
+        StreamDescription description;
+        description.capability  = StreamCapability::BYPASS;
+        description.max_flows   = ReadReqConfig::MAXIMUM_NUM_ENQUEUED_REQUESTS;
+        description.max_buffers = mem_config_->maximum_num_enqueued_buffers();
+        description.values_port = num_string_decoders_ + cc_config->num_decoders();
+        stream_descriptions.push_back(description);
     }
-    assert(stream_descriptions.size() == mem_config_->num_streams());
+    assert(stream_descriptions.size() == read_req_config->num_streams());
+    if (stream_descriptions.size() + num_string_decoders_ != mem_config_->num_streams()) {
+        std::ostringstream msg;
+        msg << "The hardware reports " << mem_config_->num_streams() << " output ports, expected "
+            << stream_descriptions.size() + num_string_decoders_ << " for "
+            << stream_descriptions.size() << " streams and " << num_string_decoders_
+            << " string decoders";
+        throw std::runtime_error(msg.str());
+    }
     scheduler_ = std::make_unique<Scheduler>(*this, std::move(stream_descriptions));
 }
 
@@ -181,15 +206,15 @@ std::shared_ptr<libstf::Buffer> OasisContext::allocate_output_buffer(size_t size
     return libstf::make_buffer(memory_pool_, ptr, size, capacity);
 }
 
-void OasisContext::enqueue_output_buffer(libstf::stream_t stream, libstf::Buffer &buffer) {
+void OasisContext::enqueue_output_buffer(libstf::stream_t port, libstf::Buffer &buffer) {
     tlb_manager_->ensure_tlb_mapping(reinterpret_cast<std::byte *>(buffer.ptr), buffer.capacity);
-    mem_config_->enqueue_buffer(stream, buffer);
+    mem_config_->enqueue_buffer(port, buffer);
 }
 
 void OasisContext::handle_interrupt(int value) {
     libstf::Profiler::open_regions({"oasis::OasisContext::handle_interrupt"});
-    // The FPGA encodes the interrupt as: [stream_id | bytes_written | last], from the low bit up.
-    const libstf::stream_t stream_id =
+    // The FPGA encodes the interrupt as: [port | bytes_written | last], from the low bit up.
+    const libstf::stream_t port =
         value & ((1u << libstf::FPGA_INTERRUPT_STREAM_ID_BITS) - 1);
     const uint32_t bytes_written =
         (value >> libstf::FPGA_INTERRUPT_STREAM_ID_BITS) &
@@ -198,7 +223,7 @@ void OasisContext::handle_interrupt(int value) {
                                   libstf::FPGA_INTERRUPT_TRANSFER_SIZE_BITS)) &
                        1) != 0;
 
-    scheduler_->handle_completion(stream_id, bytes_written, last);
+    scheduler_->handle_completion(port, bytes_written, last);
     libstf::Profiler::close_regions({"oasis::OasisContext::handle_interrupt"});
 }
 

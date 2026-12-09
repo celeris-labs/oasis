@@ -3,6 +3,7 @@
 #include "coalesced_fetcher.hpp"
 #include "column_reader.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/types/blob.hpp"
 #include "duckdb/common/multi_file/multi_file_options.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/function/partition_stats.hpp"
@@ -21,6 +22,7 @@
 #include "parcore_metadata_util.hpp"
 #include "parquet_reader.hpp"
 #include "thrift_tools.hpp"
+#include "utf8proc_wrapper.hpp"
 #include "rdma_file_system.hpp"
 #include "reader/struct_column_reader.hpp"
 #include "filter_pushdown.hpp"
@@ -180,6 +182,27 @@ static bool OasisScanPushdownCast(ClientContext &context, const TableFunctionPro
 	return true;
 }
 
+// Whether the string decoders can decode the column in every row group: A VARCHAR or BLOB column
+// without a cast, PLAIN or dictionary-encoded, whose records and heap fit one output buffer each.
+// Otherwise DuckDB decodes it on the CPU.
+static bool DecodableOnStringDecoders(const OasisScanBindData &bind, idx_t col_id) {
+	const auto &type = bind.output_types[col_id];
+	if ((type.id() != LogicalTypeId::VARCHAR && type.id() != LogicalTypeId::BLOB) || type != bind.column_types[col_id]) {
+		return false;
+	}
+	const auto &row_groups = bind.metadata_reader->GetFileMetadata()->row_groups;
+	for (idx_t group = 0; group < bind.metadata.groups.size(); group++) {
+		const auto &cc = bind.metadata.groups[group].chunks[col_id];
+		const auto &cmd = row_groups[group].columns[col_id].meta_data;
+		if (!parcore::metadata::is_string_type(cc.type) || !HasOnlyStringDecoderEncodings(cmd) ||
+		    cc.num_values * sizeof(string_t) > libstf::MAXIMUM_OUTPUT_WRITER_BUFFER_SIZE ||
+		    static_cast<size_t>(cmd.total_uncompressed_size) > libstf::MAXIMUM_OUTPUT_WRITER_BUFFER_SIZE) {
+			return false;
+		}
+	}
+	return true;
+}
+
 unique_ptr<GlobalTableFunctionState> OasisScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind_data = input.bind_data->Cast<OasisScanBindData>();
 	auto &ctx = GetOrCreateOasisContext(context);
@@ -213,6 +236,10 @@ unique_ptr<GlobalTableFunctionState> OasisScanInitGlobal(ClientContext &context,
 	context.TryGetCurrentSetting("oasis_defer_dict_decoding", defer_val);
 	gstate->defer_dict_decoding = !defer_val.IsNull() && defer_val.GetValue<bool>();
 
+	Value string_val;
+	context.TryGetCurrentSetting("oasis_string_decoding", string_val);
+	gstate->string_decoding = (string_val.IsNull() || string_val.GetValue<bool>()) && ctx.num_string_decoders() > 0;
+
 	for (auto col_id : input.column_ids) {
 		const auto &chunk = bind_data.metadata.groups[0].chunks[col_id];
 		if (parcore::metadata::is_libstf_type(chunk.type)) {
@@ -239,6 +266,8 @@ unique_ptr<GlobalTableFunctionState> OasisScanInitGlobal(ClientContext &context,
 			    (column_type.id() == LogicalTypeId::BIGINT ||
 			     (column_type.id() == LogicalTypeId::DECIMAL && column_type.InternalType() == PhysicalType::INT64));
 			gstate->projected_columns.push_back({col_id, duckdb_size, false, narrowable, cast_type});
+		} else if (gstate->string_decoding && DecodableOnStringDecoders(bind_data, col_id)) {
+			gstate->projected_columns.push_back({col_id, sizeof(string_t), false, false, std::nullopt, true});
 		} else {
 			// CPU path: Variable-length type (BYTE_ARRAY/string) decoded by DuckDB's ColumnReader.
 			gstate->projected_columns.push_back({col_id, 0, true});
@@ -408,14 +437,16 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 		const auto &cc = bind.metadata.groups[group].chunks[col.column_id];
 
 		// A deferred chunk's output is the dictionary, at most the chunk's uncompressed size, and an
-		// index of at most 4 bytes per value.
+		// index of at most 4 bytes per value. A string dictionary is one string_t record per entry, and
+		// every PLAIN entry takes at least its 4-byte length, so at most 4x the uncompressed size.
 		const auto &cmd = lstate.parquet_reader->GetFileMetadata()->row_groups[group].columns[col.column_id].meta_data;
-		const size_t deferred_size =
-		    static_cast<size_t>(cmd.total_uncompressed_size) + cc.num_values * sizeof(uint32_t);
+		const size_t dictionary_bound = static_cast<size_t>(cmd.total_uncompressed_size) *
+		                                (col.is_string ? sizeof(string_t) / sizeof(uint32_t) : 1);
+		const size_t deferred_size = dictionary_bound + cc.num_values * sizeof(uint32_t);
 		// The scan converts the dictionary to its type by keeping the low bytes, like the decoders do
 		const size_t value_width = libstf::size_of(parcore::metadata::to_libstf_type(cc.type));
 		pending.deferred[i] = gstate.defer_dict_decoding && HasOnlyDictionaryPages(cmd) &&
-		                      value_width >= sizeof(int32_t) && col.elem_size <= value_width &&
+		                      (col.is_string || (value_width >= sizeof(int32_t) && col.elem_size <= value_width)) &&
 		                      deferred_size <= libstf::MAXIMUM_OUTPUT_WRITER_BUFFER_SIZE;
 		pending.narrowed[i] = !pending.deferred[i] && gstate.narrow_transfer && col.narrowable &&
 		                      ChunkFitsInt32(lstate, group, col.column_id);
@@ -472,17 +503,28 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 	// Build the QuerySplinter for the whole row group -- one decode flow per hardware column, one
 	// raw bypass flow per CPU column (RDMA only). The scheduler capability-matches and
 	// load-balances the flows across the hardware streams and closes the handle once all finish.
+	const size_t num_columns = gstate.projected_columns.size();
 	oasis::QuerySplinter splinter;
 	splinter.streams.reserve(pending.hw_slot.size() + pending.cpu_slot.size());
+	pending.batches_remaining = 0;
 	for (size_t k = 0; k < pending.hw_slot.size(); k++) {
 		const auto &cc = *pending.hw_chunks[k];
 		const auto &col = gstate.projected_columns[pending.hw_slot[k]];
 		auto type = parcore::metadata::to_libstf_type(cc.type);
 		const bool deferred = pending.deferred[pending.hw_slot[k]];
-		// A deferred chunk keeps the physical type, the scan converts the dictionary
-		auto logical_type = deferred                               ? type
+		// A deferred chunk keeps the physical type, the scan converts the dictionary. Strings keep
+		// it too, their records are DuckDB's string_t.
+		auto logical_type = deferred || col.is_string              ? type
 		                    : pending.narrowed[pending.hw_slot[k]] ? libstf::type_t::INT32_T
 		                                                           : col.cast_type.value_or(cc.logical_type());
+
+		// The heap holds the strings that do not fit inline, at most the chunk's uncompressed size.
+		// The decoders write the records with pointers into it.
+		std::shared_ptr<libstf::Buffer> heap_buffer;
+		if (col.is_string) {
+			const auto &cmd = lstate.parquet_reader->GetFileMetadata()->row_groups[group].columns[col.column_id].meta_data;
+			heap_buffer = ctx.allocate_output_buffer(std::max<size_t>(cmd.total_uncompressed_size, 1));
+		}
 
 		oasis::OperatorFlow flow;
 		if (rdma) {
@@ -490,13 +532,20 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 		} else {
 			flow.push_back(MakeHostSource(pending.fetcher->Resolve(pending.host_handles[k])));
 		}
-		flow.push_back(std::make_unique<oasis::DecodeColumnChunkOperator>(cc.compression, cc.num_values, type,
-		                                                                   cc.is_required, logical_type, deferred));
+		const uint64_t heap_addr = heap_buffer ? reinterpret_cast<uint64_t>(heap_buffer->ptr) : 0;
+		flow.push_back(std::make_unique<oasis::DecodeColumnChunkOperator>(
+		    cc.compression, cc.num_values, type, cc.is_required, logical_type, deferred, heap_addr));
 		auto sink_buffer = ctx.allocate_output_buffer(output_sizes[pending.hw_slot[k]]);
 		flow.push_back(std::make_unique<oasis::LocalSinkOperator>(std::move(sink_buffer), pending.hw_slot[k]));
+		pending.batches_remaining++;
+		// The heap's batch is tagged behind the projection indices
+		if (heap_buffer) {
+			flow.push_back(std::make_unique<oasis::LocalSinkOperator>(
+			    std::move(heap_buffer), num_columns + pending.hw_slot[k], oasis::SinkPort::HEAP));
+			pending.batches_remaining++;
+		}
 		splinter.streams.push_back(std::move(flow));
 	}
-	pending.batches_remaining = pending.hw_slot.size();
 
 	// Raw fetch of each CPU column's compressed bytes: an RDMA source writing directly into one
 	// sink whose buffers split the transfer into FPGA output-buffer-sized chunks, tagged with the
@@ -519,6 +568,7 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 	}
 
 	pending.hw_buffers.assign(gstate.projected_columns.size(), nullptr);
+	pending.heap_buffers.assign(gstate.projected_columns.size(), nullptr);
 	pending.cpu_buffers.assign(gstate.projected_columns.size(), {});
 
 	// A group with nothing to fetch or decode in hardware (e.g. a string-only projection on the
@@ -593,6 +643,12 @@ static bool TryCollectGroup(ClientContext &context, OasisScanGlobalState &gstate
 			                        (unsigned long long)pending.group,
 			                        (unsigned long long)pending.batches_remaining);
 		}
+		size_t const num_columns = gstate.projected_columns.size();
+		if (poll.batch->tag >= num_columns) {
+			pending.heap_buffers[poll.batch->tag - num_columns] = std::move(poll.batch->buffer);
+			pending.batches_remaining--;
+			continue;
+		}
 		size_t const tag = poll.batch->tag;
 		size_t const col_id = gstate.projected_columns[tag].column_id;
 		DUCKDB_LOG_DEBUG(context, "Row group %llu, column %llu ('%s') returned batch",
@@ -657,6 +713,18 @@ static void TopUpPrefetch(ClientContext &context, oasis::OasisContext &ctx, Oasi
 		pending->needs_row_filter = std::move(needs_row_filter);
 		PrefetchGroup(context, ctx, gstate, lstate, bind, *pending);
 		lstate.inflight.push_back(std::move(pending));
+	}
+}
+
+// DuckDB's VARCHAR requires valid UTF-8. Like DuckDB's Parquet reader, the scan verifies the
+// strings, the decoders do not.
+static void VerifyUtf8(const OasisScanGlobalState &gstate, Vector &vec, idx_t count) {
+	auto strings = FlatVector::GetData<string_t>(vec);
+	for (idx_t r = 0; r < count; r++) {
+		if (Utf8Proc::Analyze(strings[r].GetData(), strings[r].GetSize()) == UnicodeType::INVALID) {
+			throw InvalidInputException("Invalid string encoding found in Parquet file \"%s\": value \"%s\" is not valid UTF8!",
+			                            gstate.filename, Blob::ToString(strings[r]));
+		}
 	}
 }
 
@@ -763,17 +831,26 @@ static LoadResult GetNextGroup(ClientContext &context, oasis::OasisContext &ctx,
 	}
 
 	lstate.current_buffers = std::move(head.hw_buffers);
+	lstate.current_heaps = std::move(head.heap_buffers);
 	lstate.current_narrowed = std::move(head.narrowed);
 	lstate.current_dictionaries.assign(gstate.projected_columns.size(), {});
 	for (size_t i = 0; i < gstate.projected_columns.size(); i++) {
 		if (head.deferred.empty() || !head.deferred[i]) {
 			continue;
 		}
-		const auto column_id = gstate.projected_columns[i].column_id;
-		const auto &cc = bind.metadata.groups[head.group].chunks[column_id];
-		lstate.current_dictionaries[i] =
-		    SplitDeferredOutput(*lstate.current_buffers[i], cc.num_values,
-		                          libstf::size_of(parcore::metadata::to_libstf_type(cc.type)), bind.output_types[column_id]);
+		const auto &col = gstate.projected_columns[i];
+		const auto &cc = bind.metadata.groups[head.group].chunks[col.column_id];
+		const idx_t value_width = col.is_string ? sizeof(string_t) : libstf::size_of(parcore::metadata::to_libstf_type(cc.type));
+		auto &dictionary = lstate.current_dictionaries[i];
+		dictionary = SplitDeferredOutput(*lstate.current_buffers[i], cc.num_values, value_width,
+		                                 bind.output_types[col.column_id]);
+		// A string dictionary's records point into the heap, which lives as long as the dictionary
+		if (col.is_string) {
+			dictionary.entry->data.AddAuxiliaryData(make_uniq<LibstfBufferVectorBuffer>(lstate.current_heaps[i]));
+			if (dictionary.entry->data.GetType().id() == LogicalTypeId::VARCHAR) {
+				VerifyUtf8(gstate, dictionary.entry->data, dictionary.size);
+			}
+		}
 	}
 	lstate.current_needs_row_filter = std::move(head.needs_row_filter);
 	lstate.current_buf_offset = 0;
@@ -902,6 +979,14 @@ static SliceResult EmitOneSlice(ClientContext &context, oasis::OasisContext &ctx
 		FlatVector::SetData(vec, reinterpret_cast<data_ptr_t>(buf->ptr) + lstate.current_buf_offset * col.elem_size,
 		                    count_t(emit));
 		vec.AddAuxiliaryData(make_uniq<LibstfBufferVectorBuffer>(buf));
+
+		// The long strings of the records point into the heap
+		if (col.is_string) {
+			vec.AddAuxiliaryData(make_uniq<LibstfBufferVectorBuffer>(lstate.current_heaps[i]));
+			if (vec.GetType().id() == LogicalTypeId::VARCHAR) {
+				VerifyUtf8(gstate, vec, emit);
+			}
+		}
 	}
 
 	// Decode the CPU columns and apply the pushed-down filters (late-materialized: Filter columns
@@ -914,6 +999,7 @@ static SliceResult EmitOneSlice(ClientContext &context, oasis::OasisContext &ctx
 	lstate.current_buf_offset += emit;
 	if (lstate.current_buf_offset >= total_elements) {
 		lstate.current_buffers.assign(gstate.projected_columns.size(), nullptr);
+		lstate.current_heaps.assign(gstate.projected_columns.size(), nullptr);
 		lstate.current_dictionaries.assign(gstate.projected_columns.size(), {});
 		lstate.current_buf_offset = 0;
 		lstate.current_group_num_rows = 0;

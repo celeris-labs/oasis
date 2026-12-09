@@ -67,6 +67,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "Whether read_oasis transfers column chunks whose data pages are all dictionary-encoded as their "
 	    "dictionary and indices instead of their values, and emits them as dictionary vectors.",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	config.AddExtensionOption(
+	    "oasis_string_decoding",
+	    "Whether read_oasis decodes VARCHAR and BLOB columns on the string decoders of the bitstream. "
+	    "Without string decoders, or when disabled, DuckDB decodes them on the CPU.",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
 	// Oasis scan table function
 	RegisterOasisScanFunction(loader);
