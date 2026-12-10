@@ -13,6 +13,9 @@ set(N_DECODERS 1 CACHE STRING "Number of ColumnChunkDecoders (default=1)")
 # Include Coyote's RDMA stack during synthesis (disable with -DENABLE_RDMA=OFF)
 option(ENABLE_RDMA "Enable RDMA stack" ON)
 
+# Include the FilterStage behind each decoder, with its FilterConfig (disable with -DENABLE_FILTER=OFF)
+option(ENABLE_FILTER "Enable the FilterStage" ON)
+
 # Number of vFPGAs (user applications)
 set(N_REGIONS 1)
 set(EN_STRM 1)
@@ -39,8 +42,18 @@ set(TLBL_BITS 30)
 
 validation_checks_hw()
 
+# The options that the Oasis RTL reads go into a header in the build folder. Its folder joins the
+# vFPGA folders, which Coyote takes relative to this one.
+set(OASIS_CONFIG_DIR ${CMAKE_BINARY_DIR}/oasis_config)
+if(ENABLE_FILTER)
+    file(WRITE ${OASIS_CONFIG_DIR}/hdl/oasis_config.svh "`define OASIS_EN_FILTER\n")
+else()
+    file(WRITE ${OASIS_CONFIG_DIR}/hdl/oasis_config.svh "// ENABLE_FILTER=OFF\n")
+endif()
+file(RELATIVE_PATH OASIS_CONFIG_SRC ${CMAKE_SOURCE_DIR} ${OASIS_CONFIG_DIR})
+
 load_apps (
-    VFPGA_C0_0 "src ../parcore/libstf/hardware/src ../parcore/vhsnunzip/src ../parcore/hardware/src ../celeris/hardware/src"
+    VFPGA_C0_0 "src ../parcore/libstf/hardware/src ../parcore/vhsnunzip/src ../parcore/hardware/src ../celeris/hardware/src ${OASIS_CONFIG_SRC}"
 )
 
 create_hw()

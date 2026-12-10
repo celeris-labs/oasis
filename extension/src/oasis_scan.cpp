@@ -24,10 +24,12 @@
 #include "rdma_file_system.hpp"
 #include "reader/struct_column_reader.hpp"
 #include "filter_pushdown.hpp"
+#include "hw_pushdown.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -213,6 +215,10 @@ unique_ptr<GlobalTableFunctionState> OasisScanInitGlobal(ClientContext &context,
 	context.TryGetCurrentSetting("oasis_defer_dict_decoding", defer_val);
 	gstate->defer_dict_decoding = !defer_val.IsNull() && defer_val.GetValue<bool>();
 
+	Value hw_pushdown_val;
+	context.TryGetCurrentSetting("oasis_hw_pushdown", hw_pushdown_val);
+	const bool hw_pushdown_setting = hw_pushdown_val.IsNull() || hw_pushdown_val.GetValue<bool>();
+
 	for (auto col_id : input.column_ids) {
 		const auto &chunk = bind_data.metadata.groups[0].chunks[col_id];
 		if (parcore::metadata::is_libstf_type(chunk.type)) {
@@ -243,6 +249,22 @@ unique_ptr<GlobalTableFunctionState> OasisScanInitGlobal(ClientContext &context,
 			// CPU path: Variable-length type (BYTE_ARRAY/string) decoded by DuckDB's ColumnReader.
 			gstate->projected_columns.push_back({col_id, 0, true});
 			gstate->has_cpu_columns = true;
+		}
+	}
+
+	// Hardware pushdown needs the FilterStage, buffers that an empty output consumes (a filtered
+	// chunk may produce no bytes) and no CPU column, which would need the selection on the host.
+	// Hardware pushdown allowed: the filters of the joins arrive with the dynamic filter
+	// merge (OasisScanInitLocal), and a group without a filter the hardware takes stays on the CPU path.
+	if (hw_pushdown_setting) {
+		if (!ctx.has_filter_config()) {
+			DUCKDB_LOG_DEBUG(context, "Hardware pushdown off: the bitstream has no FilterStage.");
+		} else if (!ctx.empty_stream_consumes_buffer()) {
+			DUCKDB_LOG_DEBUG(context, "Hardware pushdown off: an empty output stream keeps its buffer.");
+		} else if (gstate->has_cpu_columns) {
+			DUCKDB_LOG_DEBUG(context, "Hardware pushdown off: the scan has CPU (string) columns.");
+		} else {
+			gstate->hw_pushdown = true;
 		}
 	}
 
@@ -285,18 +307,21 @@ unique_ptr<LocalTableFunctionState> OasisScanInitLocal(ExecutionContext &context
 
 	// Merge in the dynamic join filters, which did not exist yet when the global state was
 	// created at schedule time. The build side has completed by now (pipeline dependency), so the
-	// set is final. call_once publishes gstate.filters to every worker before it builds its
+	// set is final, and what the hardware takes of it is classified here, once per scan. call_once
+	// publishes gstate.filters and gstate.pushdown_filters to every worker before it builds its
 	// per-worker filter states below.
 	std::call_once(gstate.dynamic_filter_merge, [&]() {
-		if (!gstate.physical_scan) {
-			return;
-		}
-		auto &dynamic_filters = gstate.physical_scan->dynamic_filters;
-		if (dynamic_filters && dynamic_filters->HasFilters()) {
-			gstate.merged_filters = dynamic_filters->GetFinalTableFilters(*gstate.physical_scan, gstate.filters);
-			if (gstate.merged_filters) {
-				gstate.filters = gstate.merged_filters.get();
+		if (gstate.physical_scan) {
+			auto &dynamic_filters = gstate.physical_scan->dynamic_filters;
+			if (dynamic_filters && dynamic_filters->HasFilters()) {
+				gstate.merged_filters = dynamic_filters->GetFinalTableFilters(*gstate.physical_scan, gstate.filters);
+				if (gstate.merged_filters) {
+					gstate.filters = gstate.merged_filters.get();
+				}
 			}
+		}
+		if (gstate.hw_pushdown && gstate.filters) {
+			gstate.pushdown_filters = ClassifyHwPushdownFilters(context.client, gstate, bind_data);
 		}
 	});
 
@@ -336,6 +361,7 @@ unique_ptr<LocalTableFunctionState> OasisScanInitLocal(ExecutionContext &context
 	// owned by this worker), splitting top-level ANDs into per-conjunct filters (BuildScanFilters).
 	if (gstate.filters) {
 		BuildScanFilters(context.client, *gstate.filters, gstate, bind_data, lstate->scan_filters);
+		D_ASSERT(gstate.pushdown_filters.empty() || gstate.pushdown_filters.size() == lstate->scan_filters.size());
 	}
 
 	return std::move(lstate);
@@ -394,7 +420,6 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 	pending.hw_chunks.reserve(gstate.projected_columns.size());
 	pending.narrowed.assign(gstate.projected_columns.size(), false);
 	pending.deferred.assign(gstate.projected_columns.size(), false);
-	std::vector<size_t> output_sizes(gstate.projected_columns.size(), 0);
 	for (size_t i = 0; i < gstate.projected_columns.size(); i++) {
 		const auto &col = gstate.projected_columns[i];
 		if (col.is_cpu) {
@@ -405,7 +430,27 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 			continue;
 		}
 
-		const auto &cc = bind.metadata.groups[group].chunks[col.column_id];
+		pending.hw_slot.push_back(i);
+		pending.hw_chunks.push_back(&bind.metadata.groups[group].chunks[col.column_id]);
+	}
+
+	// Hardware pushdown of the group: the FilterSpec and the dispatch order of the chunks. The
+	// filter columns go first and pass their selection to the others through the decoder, so the
+	// splinter's flows are pinned to one decoder.
+	if (!PlanHwPushdown(context, gstate, lstate, bind, pending)) {
+		pending.order.resize(pending.hw_slot.size());
+		std::iota(pending.order.begin(), pending.order.end(), 0);
+		pending.specs.assign(pending.hw_slot.size(), oasis::FilterSpec {});
+		pending.hw_emit.assign(gstate.projected_columns.size(), true);
+	}
+
+	// The transfer of each hardware chunk. A group the hardware filters defers no column: the
+	// FilterStage selects values, and a deferred chunk leaves the decoder as bytes.
+	std::vector<size_t> output_sizes(gstate.projected_columns.size(), 0);
+	for (size_t k = 0; k < pending.hw_slot.size(); k++) {
+		const size_t i = pending.hw_slot[k];
+		const auto &col = gstate.projected_columns[i];
+		const auto &cc = *pending.hw_chunks[k];
 
 		// A deferred chunk's output is the dictionary, at most the chunk's uncompressed size, and an
 		// index of at most 4 bytes per value.
@@ -414,7 +459,7 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 		    static_cast<size_t>(cmd.total_uncompressed_size) + cc.num_values * sizeof(uint32_t);
 		// The scan converts the dictionary to its type by keeping the low bytes, like the decoders do
 		const size_t value_width = libstf::size_of(parcore::metadata::to_libstf_type(cc.type));
-		pending.deferred[i] = gstate.defer_dict_decoding && HasOnlyDictionaryPages(cmd) &&
+		pending.deferred[i] = gstate.defer_dict_decoding && !pending.pushed_down && HasOnlyDictionaryPages(cmd) &&
 		                      value_width >= sizeof(int32_t) && col.elem_size <= value_width &&
 		                      deferred_size <= libstf::MAXIMUM_OUTPUT_WRITER_BUFFER_SIZE;
 		pending.narrowed[i] = !pending.deferred[i] && gstate.narrow_transfer && col.narrowable &&
@@ -423,8 +468,7 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 		// Enforce the one-buffer-per-chunk invariant: the decoded output must fit in a single FPGA
 		// output buffer. num_values is the row count, the element width is the transfer width.
 		const size_t decoded_size =
-		    pending.deferred[i] ? deferred_size
-		                        : cc.num_values * (pending.narrowed[i] ? sizeof(int32_t) : col.elem_size);
+		    pending.deferred[i] ? deferred_size : cc.num_values * col.TransferSize(pending.narrowed[i]);
 		output_sizes[i] = decoded_size;
 		if (decoded_size > libstf::MAXIMUM_OUTPUT_WRITER_BUFFER_SIZE) {
 			throw NotImplementedException(
@@ -433,9 +477,6 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 			    bind.metadata.column_names[col.column_id].c_str(), (unsigned long long)group,
 			    (unsigned long long)decoded_size, (unsigned long long)libstf::MAXIMUM_OUTPUT_WRITER_BUFFER_SIZE);
 		}
-
-		pending.hw_slot.push_back(i);
-		pending.hw_chunks.push_back(&cc);
 	}
 
 	if (!rdma) {
@@ -474,9 +515,11 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 	// load-balances the flows across the hardware streams and closes the handle once all finish.
 	oasis::QuerySplinter splinter;
 	splinter.streams.reserve(pending.hw_slot.size() + pending.cpu_slot.size());
-	for (size_t k = 0; k < pending.hw_slot.size(); k++) {
+	splinter.pin_flows = pending.pushed_down;
+	for (size_t k : pending.order) {
 		const auto &cc = *pending.hw_chunks[k];
 		const auto &col = gstate.projected_columns[pending.hw_slot[k]];
+		const auto &spec = pending.specs[k];
 		auto type = parcore::metadata::to_libstf_type(cc.type);
 		const bool deferred = pending.deferred[pending.hw_slot[k]];
 		// A deferred chunk keeps the physical type, the scan converts the dictionary
@@ -491,8 +534,10 @@ static void PrefetchGroup(ClientContext &context, oasis::OasisContext &ctx, Oasi
 			flow.push_back(MakeHostSource(pending.fetcher->Resolve(pending.host_handles[k])));
 		}
 		flow.push_back(std::make_unique<oasis::DecodeColumnChunkOperator>(cc.compression, cc.num_values, type,
-		                                                                   cc.is_required, logical_type, deferred));
-		auto sink_buffer = ctx.allocate_output_buffer(output_sizes[pending.hw_slot[k]]);
+		                                                                   cc.is_required, logical_type, deferred,
+		                                                                   spec));
+		// A chunk the hardware does not emit still takes one (minimal) buffer
+		auto sink_buffer = ctx.allocate_output_buffer(spec.emit ? output_sizes[pending.hw_slot[k]] : 0);
 		flow.push_back(std::make_unique<oasis::LocalSinkOperator>(std::move(sink_buffer), pending.hw_slot[k]));
 		splinter.streams.push_back(std::move(flow));
 	}
@@ -730,6 +775,31 @@ static void SelectDictionaryIndices(const OasisScanLocalState::DictionaryColumn 
 	}
 }
 
+// The rows of a hardware-filtered group: the bytes the hardware wrote for the first emitted column
+// (every emitted column has the same rows) divided by its element size. Checks that the hardware
+// wrote nothing for the columns it does not emit and whole elements for that column.
+static size_t HwPushdownRows(const OasisScanGlobalState &gstate, const OasisScanLocalState::PendingGroup &head) {
+	for (size_t i = 0; i < gstate.projected_columns.size(); i++) {
+		if (head.hw_emit[i] || !head.hw_buffers[i]) {
+			continue;
+		}
+		if (head.hw_buffers[i]->size != 0) {
+			throw InternalException("Row group %llu: the hardware wrote %llu bytes for column %llu it does not emit",
+			                        (unsigned long long)head.group, (unsigned long long)head.hw_buffers[i]->size,
+			                        (unsigned long long)i);
+		}
+	}
+	const size_t carrier = std::find(head.hw_emit.begin(), head.hw_emit.end(), true) - head.hw_emit.begin();
+	D_ASSERT(carrier < head.hw_emit.size()); // PlanHwPushdown emits at least one column
+	const size_t transfer_size = gstate.projected_columns[carrier].TransferSize(head.narrowed[carrier]);
+	const size_t bytes = head.hw_buffers[carrier]->size;
+	if (bytes % transfer_size != 0) {
+		throw InternalException("Row group %llu: the hardware wrote %llu bytes for column %llu, not whole elements",
+		                        (unsigned long long)head.group, (unsigned long long)bytes, (unsigned long long)carrier);
+	}
+	return bytes / transfer_size;
+}
+
 static LoadResult GetNextGroup(ClientContext &context, oasis::OasisContext &ctx, OasisScanGlobalState &gstate,
                                OasisScanLocalState &lstate, const OasisScanBindData &bind,
                                std::vector<unique_ptr<AsyncTask>> &out_tasks) {
@@ -762,6 +832,19 @@ static LoadResult GetNextGroup(ClientContext &context, oasis::OasisContext &ctx,
 		}
 	}
 
+	// A hardware-filtered group has the rows the hardware kept. A group without any loads with 0
+	// rows, and EmitOneSlice goes on to the next one.
+	size_t num_rows = head.num_rows;
+	if (head.pushed_down) {
+		num_rows = HwPushdownRows(gstate, head);
+		lstate.hw_pushdown_groups++;
+		lstate.hw_pushdown_rows_in += head.num_rows;
+		lstate.hw_pushdown_rows_out += num_rows;
+		DUCKDB_LOG_DEBUG(context, "Row group %llu: %llu of %llu rows pass the pushed-down filter",
+		                 (unsigned long long)head.group, (unsigned long long)num_rows,
+		                 (unsigned long long)head.num_rows);
+	}
+
 	lstate.current_buffers = std::move(head.hw_buffers);
 	lstate.current_narrowed = std::move(head.narrowed);
 	lstate.current_dictionaries.assign(gstate.projected_columns.size(), {});
@@ -776,8 +859,9 @@ static LoadResult GetNextGroup(ClientContext &context, oasis::OasisContext &ctx,
 		                          libstf::size_of(parcore::metadata::to_libstf_type(cc.type)), bind.output_types[column_id]);
 	}
 	lstate.current_needs_row_filter = std::move(head.needs_row_filter);
+	lstate.current_hw_emit = std::move(head.hw_emit);
 	lstate.current_buf_offset = 0;
-	lstate.current_group_num_rows = head.num_rows;
+	lstate.current_group_num_rows = num_rows;
 	lstate.current_group = head.group;
 
 	// For RDMA, stage the splinter-fetched CPU column bytes on the handle the thrift transport
@@ -820,8 +904,9 @@ struct SliceResult {
 static SliceResult EmitOneSlice(ClientContext &context, oasis::OasisContext &ctx, OasisScanGlobalState &gstate,
                                 OasisScanLocalState &lstate, const OasisScanBindData &bind, DataChunk &output,
                                 std::vector<unique_ptr<AsyncTask>> &out_tasks) {
-	// When the current group is fully emitted, decode/claim the next one.
-	if (lstate.current_group_num_rows == 0) {
+	// When the current group is fully emitted, decode/claim the next one. A hardware-filtered group
+	// without a passing row loads with 0 rows and is passed over.
+	while (lstate.current_group_num_rows == 0) {
 		auto load = GetNextGroup(context, ctx, gstate, lstate, bind, out_tasks);
 		if (load != LoadResult::LOADED) {
 			return {0, load}; // BLOCKED or EXHAUSTED.
@@ -845,6 +930,10 @@ static SliceResult EmitOneSlice(ClientContext &context, oasis::OasisContext &ctx
 			continue; // Decoded by DecodeAndFilterSlice below.
 		}
 
+		if (!lstate.current_hw_emit[i]) {
+			continue; // The hardware filtered on this column and wrote nothing. Its filters are done.
+		}
+
 		auto &vec = scan_chunk.data[i];
 
 		const auto &dictionary = lstate.current_dictionaries[i];
@@ -857,7 +946,7 @@ static SliceResult EmitOneSlice(ClientContext &context, oasis::OasisContext &ctx
 
 		auto &buf = lstate.current_buffers[i];
 		const bool narrowed = lstate.current_narrowed[i];
-		const size_t transfer_size = narrowed ? sizeof(int32_t) : col.elem_size;
+		const size_t transfer_size = col.TransferSize(narrowed);
 		if (buf->size / transfer_size != total_elements) {
 			throw InternalException(
 			    "ParCore buffer layout mismatch across columns: column %llu has %llu elements, expected %llu",
@@ -1020,8 +1109,14 @@ void OasisScanGetMetrics(TableFunctionGetMetricsInput &input) {
 		auto &lstate = input.local_state->Cast<OasisScanLocalState>();
 		gstate.filter_time_ns += lstate.filter_time_ns;
 		gstate.string_decode_time_ns += lstate.string_decode_time_ns;
+		gstate.hw_pushdown_groups += lstate.hw_pushdown_groups;
+		gstate.hw_pushdown_rows_in += lstate.hw_pushdown_rows_in;
+		gstate.hw_pushdown_rows_out += lstate.hw_pushdown_rows_out;
 		lstate.filter_time_ns = 0;
 		lstate.string_decode_time_ns = 0;
+		lstate.hw_pushdown_groups = 0;
+		lstate.hw_pushdown_rows_in = 0;
+		lstate.hw_pushdown_rows_out = 0;
 	}
 
 	// Sums over all workers, so they can exceed the operator's wall-clock time.
@@ -1031,6 +1126,11 @@ void OasisScanGetMetrics(TableFunctionGetMetricsInput &input) {
 	}
 	if (gstate.has_cpu_columns) {
 		input.operator_metrics.AddExtraInfo("String Decode Time", seconds(gstate.string_decode_time_ns.load()));
+	}
+	if (gstate.hw_pushdown) {
+		input.operator_metrics.AddExtraInfo("HW Pushdown Groups", std::to_string(gstate.hw_pushdown_groups.load()));
+		input.operator_metrics.AddExtraInfo("HW Pushdown Rows In", std::to_string(gstate.hw_pushdown_rows_in.load()));
+		input.operator_metrics.AddExtraInfo("HW Pushdown Rows Out", std::to_string(gstate.hw_pushdown_rows_out.load()));
 	}
 }
 

@@ -1,0 +1,68 @@
+# name: test/sql/oasis_hw_pushdown.test
+# description: Hardware pushdown of read_oasis (oasis_hw_pushdown) -- the same results with the FilterStage and on the CPU
+# group: [oasis]
+
+require oasis
+
+require parquet
+
+# data/mixed_small.parquet: c_int32 = 0..65535, c_int64 = 1e6 * c_int32, c_float = 0.5 * c_int32,
+# c_double = 1.25 * c_int32, in 8 row groups of 8192. With oasis_hw_pushdown the decoders compare the
+# INT32 and INT64 columns with the constants and drop the failing rows of every column; without it
+# the CPU filters the decoded vectors. On a bitstream without the FilterStage both runs take the CPU.
+
+foreach hw_pushdown true false
+
+statement ok
+SET oasis_hw_pushdown = ${hw_pushdown};
+
+# A range inside the row groups 0 to 2, the filter column is also projected.
+query II
+SELECT count(*), sum(c_int64) FROM read_oasis('data/mixed_small.parquet') WHERE c_int32 BETWEEN 100 AND 20000;
+----
+19901	200005050000000
+
+# The filter column is not projected: the hardware emits only c_double.
+query IRR
+SELECT count(*), min(c_double), max(c_double) FROM read_oasis('data/mixed_small.parquet') WHERE c_int64 >= 60000000000;
+----
+5536	75000.0	81918.75
+
+# No column is projected: the filter column carries the row count.
+query I
+SELECT count(*) FROM read_oasis('data/mixed_small.parquet') WHERE c_int32 < 10;
+----
+10
+
+# A negated interval.
+query I
+SELECT count(*) FROM read_oasis('data/mixed_small.parquet') WHERE c_int32 <> 5;
+----
+65535
+
+# Two filter columns of different width, a third column projected.
+query IR
+SELECT count(*), max(c_double) FROM read_oasis('data/mixed_small.parquet')
+WHERE c_int32 >= 1000 AND c_int64 < 2000000000;
+----
+1000	2498.75
+
+# A conjunct the hardware takes next to one that stays on the CPU (FLOAT).
+query II
+SELECT count(*), sum(c_int64) FROM read_oasis('data/mixed_small.parquet') WHERE c_int32 < 30000 AND c_float > 100;
+----
+29799	449964900000000
+
+# No row of row group 0 passes, and its statistics cannot prune it: an empty output stream.
+query I
+SELECT count(*) FROM read_oasis('data/mixed_small.parquet') WHERE c_int64 = 1500000;
+----
+0
+
+# The scan after the empty row group reads its buffers as usual.
+query II
+SELECT count(*), sum(c_int32) FROM read_oasis('data/mixed_small.parquet') WHERE c_int64 <= 3000000;
+----
+4	6
+
+endloop

@@ -39,6 +39,22 @@ private:
 	std::chrono::steady_clock::time_point start;
 };
 
+// Closed interval on the integer the hardware compares (the stored value: days for DATE, the
+// unscaled value for DECIMAL, the stored units for TIMESTAMP and TIME). With negate the values
+// outside pass. See hw_pushdown.hpp.
+struct HwInterval {
+	int64_t lo;
+	int64_t hi;
+	bool negate = false;
+};
+
+// What the hardware takes of one scan filter (hw_pushdown.hpp), the same for every worker and row group.
+struct HwPushdownFilter {
+	// The interval the hardware compares for this filter, if it is a comparison of the column with a
+	// constant the FilterStage can take.
+	std::optional<HwInterval> interval;
+};
+
 // Per-worker state for one pushed-down TableFilter. TableFilterState is not safe to share across
 // threads, so each worker owns its own (mirrors ParquetReader's per-scan-state scan_filters).
 struct OasisScanFilter {
@@ -92,6 +108,11 @@ struct ProjectedColumn {
 	bool narrowable = false;
 	// Type the decoders cast the column to for a cast pushed into the scan (oasis_cast_pushdown).
 	std::optional<libstf::type_t> cast_type;
+
+	// Bytes per value the hardware writes for a chunk of the column, 4 for a narrowed chunk.
+	size_t TransferSize(bool narrowed) const {
+		return narrowed ? sizeof(int32_t) : elem_size;
+	}
 };
 
 // Global scan state shared across all DuckDB worker threads of one read_oasis scan. Following
@@ -123,6 +144,12 @@ struct OasisScanGlobalState : public GlobalTableFunctionState {
 
 	optional_ptr<TableFilterSet> filters;
 
+	// Hardware pushdown (oasis_hw_pushdown): the FilterStage of each decoder compares the values of a
+	// column chunk with an interval and drops the rows that fail from every column of the row group
+	// (hw_pushdown.hpp). Off for scans with CPU columns, which would need the selection on the host,
+	// and without the FilterStage in the bitstream.
+	bool hw_pushdown = false;
+
 	// Dynamic join filters (min/max pushed by hash joins into the probe-side scan). Our global
 	// state is created at schedule time (INITIALIZE_ON_SCHEDULE), before the build side has run,
 	// so PhysicalTableScan's own dynamic-filter merge sees an empty set and drops them. Instead we
@@ -131,6 +158,10 @@ struct OasisScanGlobalState : public GlobalTableFunctionState {
 	optional_ptr<const PhysicalTableScan> physical_scan;
 	std::once_flag dynamic_filter_merge;
 	unique_ptr<TableFilterSet> merged_filters;
+
+	// What the hardware takes of each filter, one entry per filter of BuildScanFilters, in its order:
+	// classified once, after the dynamic filter merge (ClassifyHwPushdownFilters).
+	std::vector<HwPushdownFilter> pushdown_filters;
 
 	// Row-group cursor: the next group to hand out. Claimed atomically by workers.
 	std::atomic<size_t> next_group {0};
@@ -150,6 +181,9 @@ struct OasisScanGlobalState : public GlobalTableFunctionState {
 	// finishes (OasisScanGetMetrics) and reported on the query profiling tree.
 	std::atomic<uint64_t> filter_time_ns {0};
 	std::atomic<uint64_t> string_decode_time_ns {0};
+	std::atomic<uint64_t> hw_pushdown_groups {0};
+	std::atomic<uint64_t> hw_pushdown_rows_in {0};
+	std::atomic<uint64_t> hw_pushdown_rows_out {0};
 
 	idx_t MaxThreads() const override {
 		return total_groups == 0 ? 1 : total_groups;
@@ -211,6 +245,15 @@ struct OasisScanLocalState : public LocalTableFunctionState {
 		std::vector<size_t> cpu_slot;
 		std::vector<const parcore::metadata::ColumnChunk *> cpu_chunks;
 
+		// Hardware pushdown of this group (PlanHwPushdown): specs[k] is the FilterSpec of
+		// hw_chunks[k], order the k in which the chunks go to the decoder, hw_emit per projection
+		// index whether the hardware writes the column. Every emitted column has the rows of the
+		// filtered group.
+		bool pushed_down = false;
+		std::vector<oasis::FilterSpec> specs;
+		std::vector<size_t> order;
+		std::vector<bool> hw_emit;
+
 		oasis::SplinterResultHandle result;
 		bool submitted = false;
 		size_t batches_remaining = 0;
@@ -241,6 +284,10 @@ struct OasisScanLocalState : public LocalTableFunctionState {
 	// The current group's needs_row_filter mask (see PendingGroup), consumed by DecodeAndFilterSlice.
 	std::vector<bool> current_needs_row_filter;
 
+	// The current group's hw_emit flags (see PendingGroup): a hardware column the hardware did not
+	// write has no buffer contents and gets no vector.
+	std::vector<bool> current_hw_emit;
+
 	size_t current_buf_offset = 0;
 	size_t current_group_num_rows = 0;
 	idx_t current_group = 0;
@@ -249,6 +296,9 @@ struct OasisScanLocalState : public LocalTableFunctionState {
 	// when the worker's scan finishes.
 	uint64_t filter_time_ns = 0;
 	uint64_t string_decode_time_ns = 0;
+	uint64_t hw_pushdown_groups = 0;
+	uint64_t hw_pushdown_rows_in = 0;
+	uint64_t hw_pushdown_rows_out = 0;
 };
 
 void RegisterOasisScanFunction(ExtensionLoader &loader);
