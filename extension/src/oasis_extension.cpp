@@ -63,6 +63,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 	    "groups with more rows than the selection bitmap holds are filtered on the CPU.",
 	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
 	config.AddExtensionOption(
+	    "oasis_hw_pushdown_join_bounds",
+	    "Whether the hardware pushdown of read_oasis (oasis_hw_pushdown) also takes the min/max bounds that "
+	    "a hash join pushes into the scan of its probe side. A row group with no other filter in hardware "
+	    "is filtered there only when the chunk statistics expect the bounds to drop more than 10% of the "
+	    "rows.",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption(
 	    "oasis_cast_pushdown",
 	    "Whether read_oasis accepts integer narrowing casts that DuckDB pushes into the scan (e.g. BIGINT "
 	    "join keys cast to INTEGER) when the file statistics prove that all values fit, and decodes the "

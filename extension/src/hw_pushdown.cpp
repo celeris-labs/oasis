@@ -4,9 +4,12 @@
 #include "duckdb/common/limits.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/table_filter_functions.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -79,38 +82,88 @@ static HwInterval Intersect(const HwInterval &a, const HwInterval &b) {
 	return result.lo <= result.hi ? result : EMPTY_INTERVAL;
 }
 
-// The stored integer of a constant of the scan type, or nullopt for another expression or type.
-static std::optional<int64_t> StoredConstant(const Expression &constant, const LogicalType &scan_type) {
+// The stored integer of a constant of `type`, the type in which the filter reads the column, or nullopt
+// for another expression or type.
+// `*cast_type` is the type that a cast pushed into the scan narrowed the column to
+static std::optional<int64_t> StoredConstant(const Expression &constant, const LogicalType &type,
+                                             optional_ptr<const LogicalType> cast_type) {
 	if (constant.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		return std::nullopt;
 	}
 	const auto &value = constant.Cast<BoundConstantExpression>().GetValue();
-	if (value.type() != scan_type) {
+	if (value.type() != type) {
 		return std::nullopt;
+	}
+	// A column narrowed to UTINYINT or USMALLINT holds only values of that type, and the decoder emits
+	// them as 32 bit lanes for the FilterStage
+	if (cast_type && type == *cast_type &&
+	    (type.id() == LogicalTypeId::UTINYINT || type.id() == LogicalTypeId::USMALLINT)) {
+		return StoredValue(value.DefaultCastAs(LogicalType::INTEGER));
 	}
 	return StoredValue(value);
 }
 
-// The interval of a comparison of the column with a constant (also BETWEEN), or nullopt for any other
-// expression.
-static std::optional<HwInterval> ConstantInterval(const Expression &expr, const LogicalType &scan_type) {
+// Whether the expression reads the column: the column itself, or its cast to `*cast_type`. The file
+// statistics proved that every value fits that type, so the cast, also a TRY_CAST, yields the stored
+// value.
+static bool ReadsColumn(const Expression &expr, optional_ptr<const LogicalType> cast_type) {
+	if (ExpressionFilter::IsSimpleFilterColumnRef(expr)) {
+		return true;
+	}
+	return cast_type && BoundCastExpression::IsCast(expr) && expr.GetReturnType() == *cast_type &&
+	       ExpressionFilter::IsSimpleFilterColumnRef(BoundCastExpression::Child(expr.Cast<BoundFunctionExpression>()));
+}
+
+// Whether the expression is `key IS NULL` with the column read through its cast.
+static bool IsNullOfCastColumn(const Expression &expr, optional_ptr<const LogicalType> cast_type) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
+	    expr.GetExpressionType() != ExpressionType::OPERATOR_IS_NULL) {
+		return false;
+	}
+	auto &children = expr.Cast<BoundOperatorExpression>().GetChildren();
+	return children.size() == 1 && BoundCastExpression::IsCast(*children[0]) && ReadsColumn(*children[0], cast_type);
+}
+
+// The interval of a comparison of the column with a constant.
+static std::optional<HwInterval> ConstantInterval(const Expression &expr, optional_ptr<const LogicalType> cast_type) {
+	// A join reads a key through a cast as `key IS NULL OR key <comparison> constant`. The hardware
+	// compares only chunks without NULL, in which that is the comparison. Any other OR
+	// stays on the CPU.
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+	    expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR) {
+		auto &children = expr.Cast<BoundConjunctionExpression>().GetChildren();
+		if (children.size() != 2) {
+			return std::nullopt;
+		}
+		for (idx_t c = 0; c < 2; c++) {
+			if (IsNullOfCastColumn(*children[c], cast_type)) {
+				return ConstantInterval(*children[1 - c], cast_type);
+			}
+		}
+		return std::nullopt;
+	}
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return std::nullopt;
 	}
 	auto &func = expr.Cast<BoundFunctionExpression>();
-	// The optional, dynamic, bloom and prefix range filters of the joins and of a top-N
+	// The dynamic, bloom and prefix range filters of the joins and of a top-N
 	if (TableFilterFunctions::IsTableFilterFunction(func.Function())) {
 		return std::nullopt;
 	}
 
 	if (BoundComparisonExpression::IsComparison(expr)) {
-		ExpressionType comparison;
-		auto constant = ExpressionFilter::TryGetColumnConstantComparison(func, comparison);
-		if (!constant) {
+		// The constant is on either side, and the comparison is flipped for a constant on the left
+		auto comparison = expr.GetExpressionType();
+		reference<const Expression> column = BoundComparisonExpression::Left(func);
+		reference<const Expression> constant = BoundComparisonExpression::Right(func);
+		if (column.get().GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+			std::swap(column, constant);
+			comparison = FlipComparisonExpression(comparison);
+		}
+		if (!ReadsColumn(column, cast_type)) {
 			return std::nullopt;
 		}
-		// The other side is the column, and the comparison is flipped for a constant on the left
-		auto stored = StoredConstant(*constant, scan_type);
+		auto stored = StoredConstant(constant, column.get().GetReturnType(), cast_type);
 		if (!stored) {
 			return std::nullopt;
 		}
@@ -118,11 +171,12 @@ static std::optional<HwInterval> ConstantInterval(const Expression &expr, const 
 	}
 
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN && BoundBetweenExpression::HasValidBindData(func)) {
-		if (!ExpressionFilter::IsSimpleFilterColumnRef(BoundBetweenExpression::Input(func))) {
+		auto &input = BoundBetweenExpression::Input(func);
+		if (!ReadsColumn(input, cast_type)) {
 			return std::nullopt;
 		}
-		auto lower = StoredConstant(BoundBetweenExpression::LowerBound(func), scan_type);
-		auto upper = StoredConstant(BoundBetweenExpression::UpperBound(func), scan_type);
+		auto lower = StoredConstant(BoundBetweenExpression::LowerBound(func), input.GetReturnType(), cast_type);
+		auto upper = StoredConstant(BoundBetweenExpression::UpperBound(func), input.GetReturnType(), cast_type);
 		if (!lower || !upper) {
 			return std::nullopt;
 		}
@@ -137,18 +191,32 @@ static std::optional<HwInterval> ConstantInterval(const Expression &expr, const 
 	return std::nullopt;
 }
 
-// What the hardware takes of a scan filter on a hardware column: a comparison of the column with a
-// constant, be it a filter of the query or the one-key equality of a hash join. Everything else stays
-// on the CPU: the optional filters of the joins (min/max bounds, Bloom and prefix range filters), the
-// dynamic (top-N) filters, IN, OR, LIKE, a type the hardware does not compare and a column a pushed
-// cast narrowed. Independent of the row group.
+// DuckDB's threshold of the min/max bounds of a hash join: 0.9, so it evaluates them only while they
+// drop more than 10% of the rows.
+static float MinMaxThreshold() {
+	float threshold;
+	idx_t n_vectors_to_check;
+	GetThresholdAndVectorsToCheck(SelectivityOptionalFilterType::MIN_MAX, threshold, n_vectors_to_check);
+	return threshold;
+}
+
+// What the hardware takes of a scan filter on a hardware column. Independent of the row group.
+//
+// Hardware, a comparison of the column with a constant:
+//   - a filter of the query
+//   - the one-key equality of a hash join
+//   - the min/max bounds of a hash join, with `join_bounds` (optional: the hardware may drop the
+//     rows outside or keep them)
+//
+// CPU:
+//   - the Bloom and prefix range filters of the joins
+//   - the dynamic (top-N) filters
+//   - IN, OR, LIKE
+//   - a type the hardware does not compare
 static HwPushdownFilter ClassifyHwPushdownFilter(const OasisScanFilter &filter, const ProjectedColumn &col,
-                                                 const LogicalType &scan_type, libstf::type_t transfer_type) {
+                                                 const LogicalType &scan_type, libstf::type_t transfer_type,
+                                                 bool join_bounds) {
 	HwPushdownFilter hw;
-	// A column a cast narrowed, or a filter rebound to the narrow type, keeps its filters on the CPU
-	if (col.cast_type || filter.row_filter || !filter.prune_on_stats) {
-		return hw;
-	}
 	if (!oasis::FilterSpec::can_compare(transfer_type)) {
 		return hw;
 	}
@@ -159,7 +227,29 @@ static HwPushdownFilter ClassifyHwPushdownFilter(const OasisScanFilter &filter, 
 	if (!expr_filter.column_indexes.empty() || !expr_filter.expr) {
 		return hw; // Multi-column filter
 	}
-	hw.interval = ConstantInterval(*expr_filter.expr, scan_type);
+	optional_ptr<const LogicalType> cast_type;
+	if (col.cast_type) {
+		cast_type = &scan_type;
+	}
+	const auto &expr = *expr_filter.expr;
+	auto join_bound = ExpressionFilter::GetOptionalFilterChild(expr);
+	if (!join_bound) {
+		hw.interval = ConstantInterval(expr, cast_type);
+		return hw;
+	}
+	if (!join_bounds) {
+		return hw;
+	}
+	hw.interval = ConstantInterval(*join_bound, cast_type);
+	hw.optional = hw.interval.has_value();
+	// DuckDB checks the rows of a selectivity-optional filter only while it drops more than 10% of
+	// them (its threshold, 0.9 for the min/max bounds), and the rows of an optional filter never
+	auto &wrapper = expr.Cast<BoundFunctionExpression>();
+	if (wrapper.Function().GetName() == SelectivityOptionalFilterScalarFun::NAME) {
+		hw.threshold = wrapper.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>().selectivity_threshold;
+	} else {
+		hw.threshold = MinMaxThreshold();
+	}
 	return hw;
 }
 
@@ -172,6 +262,12 @@ static bool StoredInScanUnit(const OasisScanBindData &bind, const ProjectedColum
 	       root->children[col.column_id].type_info != ParquetExtraTypeInfo::UNIT_MS;
 }
 
+// Whether the lanes of the column hold its stored values with their sign. A cast of a BIGINT column
+// to UINTEGER keeps its low 32 bits, so a value from 2^31 on is a negative lane.
+static bool LanesHoldStoredValues(const OasisScanBindData &bind, const ProjectedColumn &col) {
+	return !col.cast_type || bind.output_types[col.column_id].id() != LogicalTypeId::UINTEGER;
+}
+
 std::vector<HwPushdownFilter> ClassifyHwPushdownFilters(ClientContext &context, const OasisScanGlobalState &gstate,
                                                         const OasisScanBindData &bind) {
 	std::vector<OasisScanFilter> scan_filters;
@@ -182,17 +278,17 @@ std::vector<HwPushdownFilter> ClassifyHwPushdownFilters(ClientContext &context, 
 	}
 	for (size_t f = 0; f < scan_filters.size(); f++) {
 		const auto &col = gstate.projected_columns[scan_filters[f].filter_idx];
-		if (!StoredInScanUnit(bind, col)) {
+		if (!StoredInScanUnit(bind, col) || !LanesHoldStoredValues(bind, col)) {
 			continue;
 		}
 		const auto &scan_type = bind.output_types[col.column_id];
+		const auto transfer_type = col.cast_type.value_or(bind.metadata.groups[0].chunks[col.column_id].logical_type());
 		auto &hw = pushdown_filters[f];
-		hw = ClassifyHwPushdownFilter(scan_filters[f], col, scan_type,
-		                              bind.metadata.groups[0].chunks[col.column_id].logical_type());
+		hw = ClassifyHwPushdownFilter(scan_filters[f], col, scan_type, transfer_type, gstate.hw_pushdown_join_bounds);
 		if (hw.interval) {
-			DUCKDB_LOG_DEBUG(context, "Hardware pushdown on column '%s': %s[%lld, %lld]",
-			                 bind.metadata.column_names[col.column_id].c_str(), hw.interval->negate ? "not " : "",
-			                 (long long)hw.interval->lo, (long long)hw.interval->hi);
+			DUCKDB_LOG_DEBUG(context, "Hardware pushdown on column '%s': %s%s[%lld, %lld]",
+			                 bind.metadata.column_names[col.column_id].c_str(), hw.optional ? "join " : "",
+			                 hw.interval->negate ? "not " : "", (long long)hw.interval->lo, (long long)hw.interval->hi);
 		}
 	}
 	return pushdown_filters;
@@ -252,9 +348,16 @@ bool PlanHwPushdown(ClientContext &context, const OasisScanGlobalState &gstate, 
 	const size_t num_hw = pending.hw_slot.size();
 	const size_t num_cols = gstate.projected_columns.size();
 
-	// Per hardware column: the interval of the conjuncts the hardware takes and those conjuncts.
+	// Per hardware column:
+	//   - the interval of the conjuncts the hardware takes
+	//   - those conjuncts
+	//   - whether one of them is required by DuckDB, i.e. not an optional join bound. Only a required
+	//     conjunct saves filter time on the CPU
 	std::vector<std::optional<HwInterval>> intervals(num_hw);
 	std::vector<std::vector<size_t>> taken(num_hw);
+	std::vector<bool> takes_required(num_hw, false);
+	// The largest threshold (HwPushdownFilter::threshold) of the conjuncts taken
+	std::vector<float> threshold(num_hw, 0);
 	for (size_t k = 0; k < num_hw; k++) {
 		const size_t i = pending.hw_slot[k];
 		const auto &col = gstate.projected_columns[i];
@@ -274,12 +377,15 @@ bool PlanHwPushdown(ClientContext &context, const OasisScanGlobalState &gstate, 
 		// hardware takes one interval per column.
 		auto &interval = intervals[k];
 		for (size_t f : candidates) {
-			const auto &candidate = *gstate.pushdown_filters[f].interval;
+			const auto &hw = gstate.pushdown_filters[f];
+			const auto &candidate = *hw.interval;
 			if (candidate.negate && candidates.size() > 1) {
 				continue;
 			}
 			interval = interval ? Intersect(*interval, candidate) : candidate;
 			taken[k].push_back(f);
+			takes_required[k] = takes_required[k] || !hw.optional;
+			threshold[k] = std::max(threshold[k], hw.threshold);
 		}
 	}
 	if (std::none_of(intervals.begin(), intervals.end(),
@@ -304,27 +410,57 @@ bool PlanHwPushdown(ClientContext &context, const OasisScanGlobalState &gstate, 
 		hw_emit[i] = gstate.column_emitted[i] || has_cpu_conjunct(k);
 	}
 
-	// The hardware compares every filter column that is not emitted and one emitted column at most: its
-	// values leave compacted by the final selection only if it is the last filter column. Of the emitted
-	// filter columns the one the chunk statistics expect to pass the fewest rows is compared, on a tie
-	// the first. The others keep their conjuncts on the CPU, which then filters the compacted vectors.
-	std::vector<size_t> emitted;
+	// Per filter column: the share of the group's rows that the statistics expect to pass its interval
+	// (EstimatedPassFraction).
+	std::vector<double> pass(num_hw, 1);
 	for (size_t k = 0; k < num_hw; k++) {
-		if (intervals[k] && hw_emit[pending.hw_slot[k]]) {
-			emitted.push_back(k);
-		}
-	}
-	std::optional<size_t> compare_emitted;
-	if (emitted.size() == 1) {
-		compare_emitted = emitted.front();
-	} else if (!emitted.empty()) {
-		std::vector<double> pass(num_hw, 1);
-		for (size_t k : emitted) {
+		if (intervals[k]) {
 			const auto &col = gstate.projected_columns[pending.hw_slot[k]];
 			pass[k] = EstimatedPassFraction(lstate, pending.group, col.column_id, *intervals[k]);
 		}
-		compare_emitted =
-		    *std::min_element(emitted.begin(), emitted.end(), [&](size_t a, size_t b) { return pass[a] < pass[b]; });
+	}
+
+	// Whether column k makes the group worth the hardware: it has a required conjunct, or the statistics
+	// expect its join bounds to drop more than 10% of the rows.
+	auto pays_off = [&](size_t k) {
+		return takes_required[k] || pass[k] <= threshold[k];
+	};
+
+	// The hardware compares every filter column that is not emitted and one emitted column at most: its
+	// values leave compacted by the final selection only if it is the last filter column.
+	std::vector<size_t> emitted;
+	bool worth = false;
+	for (size_t k = 0; k < num_hw; k++) {
+		if (!intervals[k]) {
+			continue;
+		}
+		if (hw_emit[pending.hw_slot[k]]) {
+			emitted.push_back(k);
+		} else {
+			worth = worth || pays_off(k);
+		}
+	}
+	// The emitted filter column that is compared:
+	//   - the one the statistics expect to pass the fewest rows
+	//   - on a tie one with a required conjunct, else the first
+	//   - never one that would leave the group not worth the hardware
+	// The other emitted filter columns keep their conjuncts on the CPU, which then filters the compacted
+	// vectors.
+	std::optional<size_t> compare_emitted;
+	for (size_t k : emitted) {
+		if (!worth && !pays_off(k)) {
+			continue;
+		}
+		if (!compare_emitted || pass[k] < pass[*compare_emitted] ||
+		    (pass[k] == pass[*compare_emitted] && takes_required[k] && !takes_required[*compare_emitted])) {
+			compare_emitted = k;
+		}
+	}
+	if (!worth && !compare_emitted) {
+		DUCKDB_LOG_DEBUG(context,
+		                 "Row group %llu on the CPU filter: the join bounds keep an estimated %.3f of the rows",
+		                 (unsigned long long)pending.group, *std::min_element(pass.begin(), pass.end()));
+		return false;
 	}
 	for (size_t k : emitted) {
 		if (compare_emitted != k) {

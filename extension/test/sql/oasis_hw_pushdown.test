@@ -66,3 +66,24 @@ SELECT count(*), sum(c_int32) FROM read_oasis('data/mixed_small.parquet') WHERE 
 4	6
 
 endloop
+
+# The min/max bounds of a hash join (oasis_hw_pushdown_join_bounds): two keys, and the build side keeps
+# c_int32 = 4000..4200, so the bounds on the probe side drop most rows of row group 0. With the
+# setting off the CPU filters them.
+
+statement ok
+SET oasis_hw_pushdown = true;
+
+foreach join_bounds true false
+
+statement ok
+SET oasis_hw_pushdown_join_bounds = ${join_bounds};
+
+query II
+SELECT count(*), sum(a.c_int64) FROM read_oasis('data/mixed_small.parquet') a
+JOIN (SELECT c_int32, c_int64 FROM read_oasis('data/mixed_small.parquet') WHERE c_double BETWEEN 5000 AND 5250) b
+ON a.c_int32 = b.c_int32 AND a.c_int64 = b.c_int64;
+----
+201	824100000000
+
+endloop

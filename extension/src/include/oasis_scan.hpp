@@ -53,6 +53,12 @@ struct HwPushdownFilter {
 	// The interval the hardware compares for this filter, if it is a comparison of the column with a
 	// constant the FilterStage can take.
 	std::optional<HwInterval> interval;
+	// Whether interval comes from an optional join filter (the min/max bounds of a hash join).
+	bool optional = false;
+	// DuckDB's threshold of an optional filter (GetThresholdAndVectorsToCheck), 0.9 for the min/max
+	// bounds: the hardware takes the filter alone only when the statistics expect it to drop more than
+	// 10% of the rows.
+	float threshold = 1;
 };
 
 // Per-worker state for one pushed-down TableFilter. TableFilterState is not safe to share across
@@ -144,11 +150,11 @@ struct OasisScanGlobalState : public GlobalTableFunctionState {
 
 	optional_ptr<TableFilterSet> filters;
 
-	// Hardware pushdown (oasis_hw_pushdown): the FilterStage of each decoder compares the values of a
-	// column chunk with an interval and drops the rows that fail from every column of the row group
-	// (hw_pushdown.hpp). Off for scans with CPU columns, which would need the selection on the host,
-	// and without the FilterStage in the bitstream.
+	// Whether the scan filters its row groups in hardware (oasis_hw_pushdown).
 	bool hw_pushdown = false;
+
+	// Whether the hardware also compares the min/max bounds of a hash join (oasis_hw_pushdown_join_bounds).
+	bool hw_pushdown_join_bounds = false;
 
 	// Dynamic join filters (min/max pushed by hash joins into the probe-side scan). Our global
 	// state is created at schedule time (INITIALIZE_ON_SCHEDULE), before the build side has run,

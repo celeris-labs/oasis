@@ -219,6 +219,10 @@ unique_ptr<GlobalTableFunctionState> OasisScanInitGlobal(ClientContext &context,
 	context.TryGetCurrentSetting("oasis_hw_pushdown", hw_pushdown_val);
 	const bool hw_pushdown_setting = hw_pushdown_val.IsNull() || hw_pushdown_val.GetValue<bool>();
 
+	Value join_bounds_val;
+	context.TryGetCurrentSetting("oasis_hw_pushdown_join_bounds", join_bounds_val);
+	gstate->hw_pushdown_join_bounds = join_bounds_val.IsNull() || join_bounds_val.GetValue<bool>();
+
 	for (auto col_id : input.column_ids) {
 		const auto &chunk = bind_data.metadata.groups[0].chunks[col_id];
 		if (parcore::metadata::is_libstf_type(chunk.type)) {
