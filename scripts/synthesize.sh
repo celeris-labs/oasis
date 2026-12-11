@@ -12,6 +12,7 @@ build finishes, reports are generated, analyzed, and emailed (if configured).
 
 Options:
   --no-rdma            Disable the Coyote RDMA stack (default: enabled).
+  --no-filter          Leave out the FilterStage of the decoders (default: included).
   --decoders N         Number of ColumnChunkDecoders (default: 1).
   --device NAME        Target FPGA device: u55c, v80, ... (default: u55c).
   --v80                Shortcut for --device v80 (Alveo V80).
@@ -31,6 +32,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --no-rdma) cmake_args+=(-DENABLE_RDMA=OFF) ;;
+        --no-filter) cmake_args+=(-DENABLE_FILTER=OFF) ;;
         --decoders) decoders="$2"; shift ;;
         --decoders=*) decoders="${1#*=}" ;;
         --v80) device=v80 ;;

@@ -54,7 +54,7 @@ For synthesis, execute the following command (only tested for the build servers 
 [HACC](https://github.com/fpgasystems/hacc), i.e., `hacc-build-**`):
 
 ```bash
-./scripts/synthesize.sh [--no-rdma] [--decoders <number-of-decoders>] [--v80]
+./scripts/synthesize.sh [--no-rdma] [--no-filter] [--decoders <number-of-decoders>] [--v80]
 ```
 
 The script spins off the synthesis in the background in a new tmux session so the user can 
@@ -62,6 +62,34 @@ disconnect from the server without the synthesis stopping. You can check the pro
 `hardware/build-**/bitgen.log`. It is expected that the synthesis takes multiple hours to finish 
 sometimes not printing anything new to the log for a while. The finished bitstream will be available 
 in `hardware/build-**/bitstreams/cyt_top.bit`.
+
+### Filter
+Each decoder is followed by a `FilterStage` (`hardware/src/hdl/filter_stage.sv`), which the DuckDB
+extension uses to drop rows before the transfer (`oasis_hw_pushdown`, see
+[extension/README.md](extension/README.md#hardware-pushdown)):
+
+```
+ColumnChunkDecoder -> FilterCompare -> FilterSelect -> FilterCompact -> TypedNDataCast -> output writer
+```
+
+`FilterCompare` compares every INT32 or INT64 value of a beat with a closed interval, `FilterSelect`
+keeps the pass bits of a row group in a bitmap (2^17 rows) so that the next column chunks of the row
+group on the same decoder drop the same rows, and `FilterCompact` packs the selected values. The
+stage selects 32 bit values, so the software has the decoder emit a column of 8 or 16 bit values
+as INT32 and the `TypedNDataCast` at the exit narrows the selected values (`exit` of `ctrl`). The
+`FilterConfig` (config slot 3) queues one entry per column chunk, in the order of the column chunk
+configurations:
+
+| Register | Write, per decoder `d` at `3 * d` | Read |
+|---|---|---|
+| 0 | `lo`, holds its value | config ID |
+| 1 | `hi`, holds its value | number of decoders |
+| 2 | `ctrl`: bit 0 `emit`, 1 `store_sel`, 2 `load_sel`, 3 `negate`, 4 `compare`, 6 to 5 `exit` (0 as it is, 1 INT16, 2 BYTE) | depth of the FIFO |
+| 3 | | rows of the selection bitmap |
+| 4 | | features, one bit per optional unit (0) |
+
+`-DENABLE_FILTER=OFF` (`--no-filter`) builds the design without the `FilterStage` and the
+`FilterConfig`. The software then filters on the CPU and the decoder narrows.
 
 ### Programming the FPGA (in the HACC)
 To program an FPGA, book one of the `hacc-u55c-**`, `hacc-gpu-v80-**` or `alveo-gpu-u55c-01` servers
